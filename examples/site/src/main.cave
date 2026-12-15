@@ -1,0 +1,247 @@
+// site: builds a small static web site and its server configuration.
+//
+//     site SITE_DIR OUT_DIR
+//
+// SITE_DIR holds `site.json` and a `templates` directory. Every page listed
+// in `site.json` is rendered through `templates/layout.mustache`: the page's
+// own template is registered as the partial `content` before each page, and
+// the other partials a template names are found with `partial_names` and
+// loaded from `templates/NAME.mustache`. Pages are HTML-escaped. Then
+// `templates/nginx.conf.mustache` is rendered with no escaping, in strict
+// mode, so that a misspelt key stops the build instead of writing an empty
+// value into the configuration. The files are written to OUT_DIR, which
+// must exist.
+use std::Option
+use std::Result
+use onyx::Escape
+use onyx::Partials
+use onyx::Template
+use onyx::Options
+use onyx::RenderError
+use jasper::Document
+
+fn say(text: &bytes) {
+    var line = std::clone_bytes(text)
+    push(line, '\n')
+    let w = fs::write_all(2, &line)
+}
+
+fn path_of(dir: &bytes, name: &[u8], suffix: &str) -> bytes {
+    var p = std::clone_bytes(dir)
+    push(p, '/')
+    std::append_byte_slice(&mut p, name)
+    std::append_str(&mut p, suffix)
+    return p
+}
+
+fn read(path: &bytes, out: &mut bytes) -> bool {
+    match fs::read_all_bytes(path) {
+        Ok(data) => {
+            *out = data
+            return true
+        }
+        Err(e) => {
+            var msg = std::bytes_from_str("site: cannot read ")
+            std::append_bytes(&mut msg, path)
+            say(&msg)
+            return false
+        }
+    }
+}
+
+fn write(path: &bytes, data: &bytes) -> bool {
+    match fs::create_or_truncate_bytes(path) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            let ok = fs::write_all(fd, data)
+            let c = fs::close_fd(fd)
+            if ok && c == 0 {
+                var msg = std::bytes_from_str("wrote ")
+                std::append_bytes(&mut msg, path)
+                say(&msg)
+                return true
+            }
+        }
+        Err(e) => { }
+    }
+    var msg = std::bytes_from_str("site: cannot write ")
+    std::append_bytes(&mut msg, path)
+    say(&msg)
+    return false
+}
+
+// Compiles templates/NAME.mustache, reporting an error with the file's name.
+fn compile_file(tdir: &bytes, name: &[u8], options: &Options) -> Result<Template, bool> {
+    let path = path_of(tdir, name, ".mustache")
+    var src: bytes = seq_new()
+    if !read(&path, &mut src) {
+        return Result::Err(false)
+    }
+    match onyx::compile(&src, options) {
+        Ok(t) => { return Result::Ok(t) }
+        Err(e) => {
+            var msg = path
+            std::append_str(&mut msg, ": ")
+            onyx::append_error(&mut msg, e)
+            say(&msg)
+            return Result::Err(false)
+        }
+    }
+}
+
+// Loads every partial that `t` names, and the partials those name, unless
+// already registered. `content` is supplied per page and is skipped.
+fn load_partials(tdir: &bytes, t: &Template, partials: &mut Partials, options: &Options) -> bool {
+    let names = onyx::partial_names(t)
+    return load_named(tdir, &names, partials, options)
+}
+
+fn load_named(tdir: &bytes, names: &[bytes], partials: &mut Partials, options: &Options) -> bool {
+    for i in 0..len(names) {
+        let name = &names[i]
+        if !std::bytes_eq_str(name, "content") && !onyx::partials_has(partials, name) {
+            match compile_file(tdir, name, options) {
+                Ok(p) => {
+                    // Register it before its own partials, so that a partial
+                    // that includes itself is loaded once.
+                    let inner = onyx::partial_names(&p)
+                    let at = onyx::partials_put(partials, name, p)
+                    if !load_named(tdir, &inner, partials, options) {
+                        return false
+                    }
+                }
+                Err(e) => { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn render_error(file: &bytes, e: &RenderError) {
+    var msg = std::clone_bytes(file)
+    std::append_str(&mut msg, ": ")
+    onyx::append_render_error(&mut msg, e)
+    say(&msg)
+}
+
+fn build(dir: &bytes, outdir: &bytes) -> i32 {
+    var tdir = std::clone_bytes(dir)
+    std::append_str(&mut tdir, "/templates")
+    let site = std::bytes_from_str("site")
+    let data_path = path_of(dir, &site, ".json")
+    var text: bytes = seq_new()
+    if !read(&data_path, &mut text) {
+        return 1
+    }
+    match jasper::parse(&text) {
+        Ok(data) => {
+            let options = onyx::options()
+            var partials = onyx::partials_new()
+            let layout_name = std::bytes_from_str("layout")
+            match compile_file(&tdir, &layout_name, &options) {
+                Ok(layout) => {
+                    if !load_partials(&tdir, &layout, &mut partials, &options) {
+                        return 1
+                    }
+                    if !pages(&tdir, outdir, &data, &layout, &mut partials, &options) {
+                        return 1
+                    }
+                    if !config(&tdir, outdir, &data, &partials, &options) {
+                        return 1
+                    }
+                    return 0
+                }
+                Err(e) => { return 1 }
+            }
+        }
+        Err(e) => {
+            var msg = data_path
+            std::append_str(&mut msg, ": ")
+            jasper::append_error(&mut msg, e)
+            say(&msg)
+            return 1
+        }
+    }
+}
+
+// Each page goes through the layout, with its own template as the partial
+// `content` and a document of its own holding `site`, `nav` and `page`.
+fn pages(tdir: &bytes, outdir: &bytes, data: &Document, layout: &Template, partials: &mut Partials, options: &Options) -> bool {
+    let list = jasper::get(data, 0, "pages")
+    for i in 0..jasper::array_len(data, list) {
+        let page = jasper::array_at(data, list, i)
+        var file: bytes = seq_new()
+        var tname: bytes = seq_new()
+        let f1 = jasper::string_copy(data, jasper::get(data, page, "file"), &mut file)
+        let f2 = jasper::string_copy(data, jasper::get(data, page, "template"), &mut tname)
+        match compile_file(tdir, &tname, options) {
+            Ok(body) => {
+                if !load_partials(tdir, &body, partials, options) {
+                    return false
+                }
+                let content = std::bytes_from_str("content")
+                let at = onyx::partials_put(partials, &content, body)
+            }
+            Err(e) => { return false }
+        }
+        var view = jasper::new_document()
+        let r = jasper::set_object(&mut view, 0)
+        let site_id = jasper::object_set_null(&mut view, 0, "site")
+        let c1 = jasper::copy(&mut view, site_id, data, jasper::get(data, 0, "site"))
+        let nav_id = jasper::object_set_null(&mut view, 0, "nav")
+        let c2 = jasper::copy(&mut view, nav_id, data, jasper::get(data, 0, "nav"))
+        let page_id = jasper::object_set_null(&mut view, 0, "page")
+        let c3 = jasper::copy(&mut view, page_id, data, page)
+        var html: bytes = seq_new()
+        match onyx::render(layout, &view, 0, partials, &mut html) {
+            Ok(done) => { }
+            Err(e) => {
+                render_error(&file, &e)
+                return false
+            }
+        }
+        let out_path = path_of(outdir, &file, "")
+        if !write(&out_path, &html) {
+            return false
+        }
+    }
+    return true
+}
+
+// The server configuration: no escaping, strict.
+fn config(tdir: &bytes, outdir: &bytes, data: &Document, partials: &Partials, options: &Options) -> bool {
+    var ropts = onyx::render_options()
+    ropts.escape = Escape::Off
+    ropts.strict = true
+    ropts.missing_partial_is_error = true
+    let name = std::bytes_from_str("nginx.conf")
+    match compile_file(tdir, &name, options) {
+        Ok(t) => {
+            var conf: bytes = seq_new()
+            match onyx::render_with(&t, data, 0, partials, &ropts, &mut conf) {
+                Ok(done) => {
+                    let out_path = path_of(outdir, &name, "")
+                    return write(&out_path, &conf)
+                }
+                Err(e) => {
+                    let label = std::bytes_from_str("nginx.conf.mustache")
+                    render_error(&label, &e)
+                    return false
+                }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn main() -> i32 {
+    if args::count() != 3 {
+        let w = fs::write_str(2, "usage: site SITE_DIR OUT_DIR\n")
+        return 2
+    }
+    var dir: bytes = seq_new()
+    let g1 = args::get(1, &mut dir)
+    var outdir: bytes = seq_new()
+    let g2 = args::get(2, &mut outdir)
+    return build(&dir, &outdir)
+}

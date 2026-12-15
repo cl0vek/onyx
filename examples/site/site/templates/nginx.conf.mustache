@@ -1,0 +1,10 @@
+# Generated from site.json by the onyx `site` example. Do not edit.
+server {
+    listen {{server.port}};
+    server_name {{server.name}};
+    root {{server.root}};
+
+    {{#server.redirects}}
+    location = {{from}} { return 301 {{to}}; }
+    {{/server.redirects}}
+}

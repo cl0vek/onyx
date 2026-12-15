@@ -1,0 +1,1825 @@
+// Onyx — Mustache templates for Cave, rendered from JSON data.
+//
+// A template is compiled once into a flat program and rendered many times.
+// The data is a `jasper::Document`: objects, arrays, strings, numbers,
+// booleans and null, named by node ids.
+//
+//     let source = std::bytes_from_str("Hello, {{name}}!")
+//     match onyx::compile(&source, &onyx::options()) {
+//         Ok(tpl) => {
+//             let partials = onyx::partials_new()
+//             var out: bytes = seq_new()
+//             match onyx::render(&tpl, &doc, 0, &partials, &mut out) {
+//                 Ok(done) => { /* out holds the text */ }
+//                 Err(e) => { /* e.kind, e.line, e.column, e.name */ }
+//             }
+//         }
+//         Err(e) => { /* e.kind, e.offset, e.line, e.column */ }
+//     }
+//
+// What is implemented:
+//   - The core of the Mustache specification (versions 1.3 and 1.4):
+//     variables, `{{{raw}}}` and `{{& raw}}`, dotted names, the implicit
+//     iterator `{{.}}`, sections, inverted sections, comments, partials with
+//     standalone indentation, set-delimiter tags, and the standalone-line
+//     white space rules.
+//   - The optional dynamic-names module of the specification
+//     (`{{>*name}}`), behind `Options.dynamic_names`. The inheritance module
+//     (`{{<parent}}`, `{{$block}}`) is not implemented.
+//   - Extensions that are not Mustache, each behind a field that is off by
+//     default: filters (`{{name | upper}}`), loop variables (`{{@index}}`) and
+//     `{{#each object}}`, a strict mode, and escapers other than HTML.
+//   - Lambdas are not implemented: Cave has no closures or function values.
+//
+// Choices where the specification leaves room:
+//   - A section is skipped for `false`, `null`, a missing key and an empty
+//     array. Everything else is truthy, including `0`, `""` and `{}`.
+//     `RenderOptions.js_truthiness` makes `0` and `""` falsey as well.
+//   - A key that is present with the value `null` is found: the search does
+//     not go on to outer contexts.
+//   - Numbers are written as they are in the data: an integer in decimal, a
+//     parsed float with its source digits (`1.50` stays `1.50`).
+//   - Booleans interpolate as `true` and `false`, `null` as nothing, arrays
+//     and objects as compact JSON.
+//   - A name may hold any bytes but white space. `{{a b}}` is an error.
+//   - Every line of a standalone partial is indented, empty ones included
+//     (as the reference Ruby implementation does); text that a variable
+//     interpolates is not.
+//
+// Rules that hold for every function here:
+//   - No template and no data make a function trap. A malformed template is
+//     an `Err` with a kind, an offset, a line and a column.
+//   - Nothing recurses. Sections may nest to any depth, and partials call
+//     each other on an explicit stack with a depth limit.
+//   - Compiling takes time linear in the template. Rendering takes time
+//     linear in the instructions executed plus the bytes written, except
+//     that a name is searched for through the open contexts, innermost
+//     first, so one lookup costs up to one object probe per open section.
+//     It stops at `RenderOptions.max_steps` and `RenderOptions.max_output`.
+//   - Offsets and lengths are `i32`, as `len` is.
+
+use std::Option
+use std::Result
+use std::Map
+use jasper::Document
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Why a template was rejected by `compile`.
+pub enum ErrorKind {
+    UnclosedTag,
+    UnclosedSection,
+    MismatchedClose,
+    UnopenedSection,
+    BadDelimiter,
+    EmptyName,
+    IllegalContent,
+    BadFilter,
+}
+
+/// A rejected template: the reason, the byte offset of the tag at fault, and that offset as a line and column, both counted from 1. A line ends at LF. The column counts characters (UTF-8 lead bytes), not bytes.
+pub struct Error {
+    kind: ErrorKind,
+    offset: i32,
+    line: i32,
+    column: i32,
+}
+
+/// What `compile` accepts beyond the core of the Mustache specification. Start from `options()` (everything off) and set fields. `dynamic_names` is an optional module of the specification; `filters` and `loops` are Onyx extensions.
+pub struct Options {
+    dynamic_names: bool,
+    filters: bool,
+    loops: bool,
+}
+
+/// How an escaped interpolation `{{name}}` is written. `Html` is the Mustache default; `Off` (the "none" escaper) writes the value unchanged; `Json` escapes it for the inside of a JSON string; `Url` percent-encodes it; `Shell` wraps it in single quotes as one shell word.
+pub enum Escape {
+    Html,
+    Off,
+    Json,
+    Url,
+    Shell,
+}
+
+/// How `render_with` renders. Start from `render_options()` and set fields.
+pub struct RenderOptions {
+    escape: Escape,
+    strict: bool,
+    missing_partial_is_error: bool,
+    js_truthiness: bool,
+    max_output: i64,
+    max_depth: i32,
+    max_steps: i64,
+}
+
+/// Why a render stopped.
+pub enum RenderErrorKind {
+    MissingVariable,
+    MissingPartial,
+    DepthExceeded,
+    OutputLimit,
+    StepLimit,
+}
+
+/// A failed render: the reason, the line and column of the tag at fault in its template, the name in the tag (a key path or a partial name), and the registered name of the partial the tag is in (empty for the template passed to `render`).
+pub struct RenderError {
+    kind: RenderErrorKind,
+    line: i32,
+    column: i32,
+    name: bytes,
+    template: bytes,
+}
+
+/// One instruction of a compiled template. An implementation detail that may change.
+pub struct Instr {
+    op: i32,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    pos: i32,
+    bol: bool,
+}
+
+/// A name used by a tag. An implementation detail that may change.
+pub struct Name {
+    start: i32,
+    len: i32,
+    part_start: i32,
+    part_count: i32,
+    special: i32,
+}
+
+/// One dot-separated part of a name. An implementation detail that may change.
+pub struct Part {
+    start: i32,
+    len: i32,
+}
+
+/// One filter of a `{{name | filter}}` tag. An implementation detail that may change.
+pub struct Filter {
+    kind: i32,
+    arg_start: i32,
+    arg_len: i32,
+    n: i32,
+}
+
+/// A compiled template. Make one with `compile`; read it through the functions of this module, not through its fields.
+pub struct Template {
+    src: bytes,
+    code: [Instr],
+    names: [Name],
+    parts: [Part],
+    filters: [Filter],
+    fargs: bytes,
+}
+
+/// A registry of compiled templates by name, used for `{{> name}}`. Make one with `partials_new` and fill it with `partials_add`.
+pub struct Partials {
+    index: Map<i32>,
+    names: [bytes],
+    items: [Template],
+}
+
+// ---------------------------------------------------------------------------
+// Internal types and constants
+// ---------------------------------------------------------------------------
+
+struct Open {
+    kind: i32,
+    close_start: i32,
+    close_len: i32,
+    pc: i32,
+    pos: i32,
+}
+
+struct Frame {
+    tpl: i32,
+    pc: i32,
+    end: i32,
+    indent_start: i32,
+    indent_len: i32,
+    keep_indent: i32,
+}
+
+struct Ctx {
+    node: i32,
+    iter: i32,
+    container: i32,
+    index: i32,
+    count: i32,
+}
+
+struct State {
+    frames: [Frame],
+    ctx: [Ctx],
+    indent: bytes,
+    steps: i64,
+    limit: i64,
+    esc: i32,
+}
+
+struct Val {
+    kind: i32,
+    node: i32,
+    n: i32,
+}
+
+struct Tag {
+    kind: i32,
+    start: i32,
+    end: i32,
+    tag_end: i32,
+    err: i32,
+}
+
+// Instruction codes.
+fn op_text() -> i32 { return 0 }
+fn op_var() -> i32 { return 1 }
+fn op_section() -> i32 { return 2 }
+fn op_inverted() -> i32 { return 3 }
+fn op_close() -> i32 { return 4 }
+fn op_nop() -> i32 { return 5 }
+fn op_partial() -> i32 { return 6 }
+
+// Kinds of open tag on the compile stack.
+fn open_section() -> i32 { return 1 }
+fn open_inverted() -> i32 { return 2 }
+
+// Kinds of `Val`.
+fn v_missing() -> i32 { return 0 }
+fn v_node() -> i32 { return 1 }
+fn v_bool() -> i32 { return 2 }
+fn v_int() -> i32 { return 3 }
+fn v_key() -> i32 { return 4 }
+
+// Special names.
+fn n_dot() -> i32 { return 1 }
+fn n_index() -> i32 { return 2 }
+fn n_first() -> i32 { return 3 }
+fn n_last() -> i32 { return 4 }
+fn n_key() -> i32 { return 5 }
+fn n_static() -> i32 { return 9 }
+
+// Filters.
+fn f_upper() -> i32 { return 1 }
+fn f_lower() -> i32 { return 2 }
+fn f_trim() -> i32 { return 3 }
+fn f_default() -> i32 { return 4 }
+fn f_length() -> i32 { return 5 }
+fn f_json() -> i32 { return 6 }
+fn f_truncate() -> i32 { return 7 }
+
+// JSON kinds as numbers.
+fn k_missing() -> i32 { return 0 }
+fn k_null() -> i32 { return 1 }
+fn k_bool() -> i32 { return 2 }
+fn k_integer() -> i32 { return 3 }
+fn k_float() -> i32 { return 4 }
+fn k_string() -> i32 { return 5 }
+fn k_array() -> i32 { return 6 }
+fn k_object() -> i32 { return 7 }
+
+fn kcode(doc: &Document, id: i32) -> i32 {
+    match jasper::kind(doc, id) {
+        Missing => { return 0 }
+        Null => { return 1 }
+        Bool => { return 2 }
+        Integer => { return 3 }
+        Float => { return 4 }
+        String => { return 5 }
+        Array => { return 6 }
+        Object => { return 7 }
+    }
+}
+
+fn esc_code(e: Escape) -> i32 {
+    match e {
+        Html => { return 0 }
+        Off => { return 1 }
+        Json => { return 2 }
+        Url => { return 3 }
+        Shell => { return 4 }
+    }
+}
+
+fn is_blank(c: u8) -> bool {
+    return c == ' ' || c == '\t'
+}
+
+fn is_ws(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// ---------------------------------------------------------------------------
+// Options and errors
+// ---------------------------------------------------------------------------
+
+/// The default compile options: the core of the Mustache specification and nothing else.
+pub fn options() -> Options {
+    return Options { dynamic_names: false, filters: false, loops: false }
+}
+
+/// Compile options with everything on: dynamic names, filters and loop extensions.
+pub fn options_all() -> Options {
+    return Options { dynamic_names: true, filters: true, loops: true }
+}
+
+/// The default render options: HTML escaping, missing keys and partials render as nothing, at most 64 MiB of output, 100 nested partials and 100,000,000 instructions executed.
+pub fn render_options() -> RenderOptions {
+    return RenderOptions {
+        escape: Escape::Html,
+        strict: false,
+        missing_partial_is_error: false,
+        js_truthiness: false,
+        max_output: 67108864,
+        max_depth: 100,
+        max_steps: 100000000,
+    }
+}
+
+fn make_error(src: &[u8], kind: ErrorKind, offset: i32) -> Error {
+    var line = 1
+    var column = 1
+    var i = 0
+    let n = len(src)
+    while i < offset && i < n {
+        let c = src[i]
+        if c == '\n' {
+            line = line + 1
+            column = 1
+        } else if (c & 192) != 128 {
+            column = column + 1
+        }
+        i = i + 1
+    }
+    return Error { kind: kind, offset: offset, line: line, column: column }
+}
+
+fn error_from_code(src: &[u8], code: i32, offset: i32) -> Error {
+    if code == 1 {
+        return make_error(src, ErrorKind::UnclosedTag, offset)
+    }
+    if code == 2 {
+        return make_error(src, ErrorKind::UnclosedSection, offset)
+    }
+    if code == 3 {
+        return make_error(src, ErrorKind::MismatchedClose, offset)
+    }
+    if code == 4 {
+        return make_error(src, ErrorKind::UnopenedSection, offset)
+    }
+    if code == 5 {
+        return make_error(src, ErrorKind::BadDelimiter, offset)
+    }
+    if code == 6 {
+        return make_error(src, ErrorKind::EmptyName, offset)
+    }
+    if code == 7 {
+        return make_error(src, ErrorKind::IllegalContent, offset)
+    }
+    return make_error(src, ErrorKind::BadFilter, offset)
+}
+
+/// Appends a one-line English description of `e` to `out`, such as `line 3, column 7: section is never closed`, without a newline.
+pub fn append_error(out: &mut bytes, e: Error) {
+    std::append_str(out, "line ")
+    std::append_i64_decimal(out, e.line as i64)
+    std::append_str(out, ", column ")
+    std::append_i64_decimal(out, e.column as i64)
+    std::append_str(out, ": ")
+    match e.kind {
+        UnclosedTag => { std::append_str(out, "tag is never closed") }
+        UnclosedSection => { std::append_str(out, "section is never closed") }
+        MismatchedClose => { std::append_str(out, "closing tag does not match the open section") }
+        UnopenedSection => { std::append_str(out, "closing tag without an open section") }
+        BadDelimiter => { std::append_str(out, "malformed set-delimiter tag") }
+        EmptyName => { std::append_str(out, "tag has no name") }
+        IllegalContent => { std::append_str(out, "illegal content in a tag") }
+        BadFilter => { std::append_str(out, "unknown or malformed filter") }
+    }
+}
+
+/// Appends a one-line English description of `e` to `out`, such as `line 2, column 9: missing variable "user.name"`, followed by ` in partial "row"` when the tag is in a partial. The name is left out when the instruction at fault has none (a limit reached in plain text). No newline.
+pub fn append_render_error(out: &mut bytes, e: &RenderError) {
+    std::append_str(out, "line ")
+    std::append_i64_decimal(out, e.line as i64)
+    std::append_str(out, ", column ")
+    std::append_i64_decimal(out, e.column as i64)
+    std::append_str(out, ": ")
+    match e.kind {
+        MissingVariable => { std::append_str(out, "missing variable") }
+        MissingPartial => { std::append_str(out, "missing partial") }
+        DepthExceeded => { std::append_str(out, "partials nested too deep at") }
+        OutputLimit => { std::append_str(out, "output limit reached") }
+        StepLimit => { std::append_str(out, "step limit reached") }
+    }
+    if len(e.name) > 0 {
+        match e.kind {
+            OutputLimit => { std::append_str(out, " at") }
+            StepLimit => { std::append_str(out, " at") }
+            _ => { }
+        }
+        std::append_str(out, " \"")
+        std::append_bytes(out, &e.name)
+        push(out, '"')
+    }
+    if len(e.template) > 0 {
+        std::append_str(out, " in partial \"")
+        std::append_bytes(out, &e.template)
+        push(out, '"')
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compiling
+// ---------------------------------------------------------------------------
+
+fn emit(t: &mut Template, op: i32, a: i32, b: i32, c: i32, d: i32, pos: i32, bol: bool) -> i32 {
+    push(t.code, Instr { op: op, a: a, b: b, c: c, d: d, pos: pos, bol: bol })
+    return len(t.code) - 1
+}
+
+// Adds the name in src[s0:e0] (trimmed) and returns its id, or -6 when it is
+// empty and -7 when it holds white space or an empty dotted part.
+fn add_name(t: &mut Template, src: &[u8], s0: i32, e0: i32, loops: bool, dotted: bool) -> i32 {
+    var s = s0
+    var e = e0
+    while s < e && is_ws(src[s]) {
+        s = s + 1
+    }
+    while e > s && is_ws(src[e - 1]) {
+        e = e - 1
+    }
+    if s == e {
+        return -6
+    }
+    for i in s..e {
+        if is_ws(src[i]) {
+            return -7
+        }
+    }
+    let ps = len(t.parts)
+    var special = 0
+    if !dotted {
+        special = n_static()
+    } else if e - s == 1 && src[s] == '.' {
+        special = n_dot()
+    } else if loops && src[s] == '@' {
+        let nm = src[s:e]
+        if std::bytes_eq_str(nm, "@index") {
+            special = n_index()
+        } else if std::bytes_eq_str(nm, "@first") {
+            special = n_first()
+        } else if std::bytes_eq_str(nm, "@last") {
+            special = n_last()
+        } else if std::bytes_eq_str(nm, "@key") {
+            special = n_key()
+        }
+    }
+    if special == 0 {
+        var a = s
+        for i in s..e {
+            if src[i] == '.' {
+                if i == a {
+                    return -7
+                }
+                push(t.parts, Part { start: a, len: i - a })
+                a = i + 1
+            }
+        }
+        if a == e {
+            return -7
+        }
+        push(t.parts, Part { start: a, len: e - a })
+    }
+    push(t.names, Name { start: s, len: e - s, part_start: ps, part_count: len(t.parts) - ps, special: special })
+    return len(t.names) - 1
+}
+
+// Parses the filters in src[s0:e0], the text after the first `|` of a
+// variable tag. Returns how many were added, or -1 for a malformed list.
+fn parse_filters(t: &mut Template, src: &[u8], s0: i32, e0: i32) -> i32 {
+    var i = s0
+    let e = e0
+    var count = 0
+    while true {
+        while i < e && is_ws(src[i]) {
+            i = i + 1
+        }
+        let a = i
+        while i < e && src[i] >= 'a' && src[i] <= 'z' {
+            i = i + 1
+        }
+        if i == a {
+            return -1
+        }
+        let word = src[a:i]
+        var kind = 0
+        if std::bytes_eq_str(word, "upper") {
+            kind = f_upper()
+        } else if std::bytes_eq_str(word, "lower") {
+            kind = f_lower()
+        } else if std::bytes_eq_str(word, "trim") {
+            kind = f_trim()
+        } else if std::bytes_eq_str(word, "default") {
+            kind = f_default()
+        } else if std::bytes_eq_str(word, "length") {
+            kind = f_length()
+        } else if std::bytes_eq_str(word, "json") {
+            kind = f_json()
+        } else if std::bytes_eq_str(word, "truncate") {
+            kind = f_truncate()
+        } else {
+            return -1
+        }
+        let arg_start = len(t.fargs)
+        var num = 0
+        if kind == f_default() || kind == f_truncate() {
+            if i >= e || src[i] != ':' {
+                return -1
+            }
+            i = i + 1
+            while i < e && is_blank(src[i]) {
+                i = i + 1
+            }
+        }
+        if kind == f_default() {
+            if i >= e || src[i] != '"' {
+                return -1
+            }
+            i = i + 1
+            var closed = false
+            while i < e {
+                let c = src[i]
+                if c == '"' {
+                    closed = true
+                    i = i + 1
+                    break
+                }
+                if c == '\\' {
+                    if i + 1 >= e {
+                        return -1
+                    }
+                    let d = src[i + 1]
+                    if d == 'n' {
+                        push(t.fargs, '\n')
+                    } else if d == 't' {
+                        push(t.fargs, '\t')
+                    } else if d == '"' || d == '\\' {
+                        push(t.fargs, d)
+                    } else {
+                        return -1
+                    }
+                    i = i + 2
+                } else {
+                    push(t.fargs, c)
+                    i = i + 1
+                }
+            }
+            if !closed {
+                return -1
+            }
+        } else if kind == f_truncate() {
+            let ds = i
+            while i < e && src[i] >= '0' && src[i] <= '9' {
+                if i - ds >= 9 {
+                    return -1
+                }
+                num = num * 10 + ((src[i] - '0') as i32)
+                i = i + 1
+            }
+            if i == ds {
+                return -1
+            }
+        }
+        push(t.filters, Filter { kind: kind, arg_start: arg_start, arg_len: len(t.fargs) - arg_start, n: num })
+        count = count + 1
+        while i < e && is_ws(src[i]) {
+            i = i + 1
+        }
+        if i == e {
+            break
+        }
+        if src[i] != '|' {
+            return -1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+// Tag kinds found by `scan_tag`.
+fn t_var() -> i32 { return 0 }
+fn t_raw() -> i32 { return 1 }
+fn t_comment() -> i32 { return 2 }
+fn t_delim() -> i32 { return 3 }
+fn t_section() -> i32 { return 4 }
+fn t_inverted() -> i32 { return 5 }
+fn t_close() -> i32 { return 6 }
+fn t_partial() -> i32 { return 7 }
+
+// Finds the kind and extent of the tag whose opening delimiter starts at p.
+// `start..end` is the tag's content after its sigil. `err` is an error code
+// (see error_from_code) or 0.
+fn scan_tag(src: &[u8], p: i32, od: &bytes, cd: &bytes, cd_brace: &bytes) -> Tag {
+    let n = len(src)
+    let q0 = p + len(od)
+    if q0 >= n {
+        return Tag { kind: 0, start: 0, end: 0, tag_end: 0, err: 1 }
+    }
+    let c0 = src[q0]
+    if c0 == '=' {
+        let e = std::bytes_find(src, cd, q0 + 1)
+        if e < 0 {
+            return Tag { kind: 0, start: 0, end: 0, tag_end: 0, err: 1 }
+        }
+        if e - 1 < q0 + 1 || src[e - 1] != '=' {
+            return Tag { kind: 0, start: 0, end: 0, tag_end: 0, err: 5 }
+        }
+        return Tag { kind: t_delim(), start: q0 + 1, end: e - 1, tag_end: e + len(cd), err: 0 }
+    }
+    if c0 == '{' {
+        let e = std::bytes_find(src, cd_brace, q0 + 1)
+        if e < 0 {
+            return Tag { kind: 0, start: 0, end: 0, tag_end: 0, err: 1 }
+        }
+        return Tag { kind: t_raw(), start: q0 + 1, end: e, tag_end: e + len(cd_brace), err: 0 }
+    }
+    let e = std::bytes_find(src, cd, q0)
+    if e < 0 {
+        return Tag { kind: 0, start: 0, end: 0, tag_end: 0, err: 1 }
+    }
+    let tag_end = e + len(cd)
+    var i = q0
+    while i < e && is_ws(src[i]) {
+        i = i + 1
+    }
+    if i == e {
+        return Tag { kind: 0, start: 0, end: 0, tag_end: 0, err: 6 }
+    }
+    let s = src[i]
+    if s == '!' {
+        return Tag { kind: t_comment(), start: i + 1, end: e, tag_end: tag_end, err: 0 }
+    }
+    if s == '#' {
+        return Tag { kind: t_section(), start: i + 1, end: e, tag_end: tag_end, err: 0 }
+    }
+    if s == '^' {
+        return Tag { kind: t_inverted(), start: i + 1, end: e, tag_end: tag_end, err: 0 }
+    }
+    if s == '/' {
+        return Tag { kind: t_close(), start: i + 1, end: e, tag_end: tag_end, err: 0 }
+    }
+    if s == '>' {
+        return Tag { kind: t_partial(), start: i + 1, end: e, tag_end: tag_end, err: 0 }
+    }
+    if s == '&' {
+        return Tag { kind: t_raw(), start: i + 1, end: e, tag_end: tag_end, err: 0 }
+    }
+    return Tag { kind: t_var(), start: i, end: e, tag_end: tag_end, err: 0 }
+}
+
+// Reads the two delimiters of a set-delimiter tag's content src[s:e] into
+// od and cd. False when the content is not two tokens free of `=`.
+fn read_delimiters(src: &[u8], s: i32, e: i32, od: &mut bytes, cd: &mut bytes) -> bool {
+    var i = s
+    while i < e && is_ws(src[i]) {
+        i = i + 1
+    }
+    let a0 = i
+    while i < e && !is_ws(src[i]) {
+        i = i + 1
+    }
+    let a1 = i
+    while i < e && is_ws(src[i]) {
+        i = i + 1
+    }
+    let b0 = i
+    while i < e && !is_ws(src[i]) {
+        i = i + 1
+    }
+    let b1 = i
+    while i < e && is_ws(src[i]) {
+        i = i + 1
+    }
+    if a1 == a0 || b1 == b0 || i != e {
+        return false
+    }
+    for k in a0..a1 {
+        if src[k] == '=' {
+            return false
+        }
+    }
+    for k in b0..b1 {
+        if src[k] == '=' {
+            return false
+        }
+    }
+    *od = std::clone_bytes(src[a0:a1])
+    *cd = std::clone_bytes(src[b0:b1])
+    return true
+}
+
+// Whether src[s:e] is the word `each` followed by white space.
+fn each_prefix(src: &[u8], s: i32, e: i32) -> i32 {
+    var i = s
+    while i < e && is_ws(src[i]) {
+        i = i + 1
+    }
+    if e - i < 6 {
+        return -1
+    }
+    if !std::bytes_eq_str(src[i:i + 4], "each") || !is_ws(src[i + 4]) {
+        return -1
+    }
+    return i
+}
+
+/// Compiles a template. The result does not refer to `template`. Linear time. An error names the first tag at fault: a tag or section that is never closed (`UnclosedTag`, `UnclosedSection`; the latter points at the opening tag), a closing tag that does not match (`MismatchedClose`) or has nothing to close (`UnopenedSection`), a malformed `{{=<% %>=}}` tag (`BadDelimiter`), a tag without a name (`EmptyName`), a name holding white space or an empty dotted part (`IllegalContent`), or an unknown or malformed filter (`BadFilter`).
+pub fn compile(template: &[u8], options: &Options) -> Result<Template, Error> {
+    var t = Template {
+        src: std::clone_bytes(template),
+        code: seq_new(),
+        names: seq_new(),
+        parts: seq_new(),
+        filters: seq_new(),
+        fargs: seq_new(),
+    }
+    var stack: [Open] = seq_new()
+    var od = std::bytes_from_str("{{")
+    var cd = std::bytes_from_str("}}")
+    var cd_brace = std::bytes_from_str("}}}")
+    let n = len(template)
+    var pos = 0
+    var text_start = 0
+    var line_start = 0
+    var scan = 0
+    var marked = false
+    // The end of the last tag that was not standalone. A tag after another
+    // on the same line is never standalone, which keeps the check below
+    // linear however many tags a line holds.
+    var last_tag_end = -1
+    while true {
+        let p = std::bytes_find(template, &od, pos)
+        if p < 0 {
+            if n > text_start {
+                let x = emit(&mut t, op_text(), text_start, n - text_start, 0, 0, text_start, !marked)
+            }
+            break
+        }
+        while scan < p {
+            if template[scan] == '\n' {
+                line_start = scan + 1
+            }
+            scan = scan + 1
+        }
+        let tag = scan_tag(template, p, &od, &cd, &cd_brace)
+        if tag.err != 0 {
+            return Result::Err(error_from_code(template, tag.err, p))
+        }
+        // Is the tag alone on its line?
+        var left_clear = last_tag_end <= line_start
+        var k = line_start
+        while left_clear && k < p {
+            if !is_blank(template[k]) {
+                left_clear = false
+                break
+            }
+            k = k + 1
+        }
+        var r = tag.tag_end
+        while r < n && is_blank(template[r]) {
+            r = r + 1
+        }
+        var after = -1
+        if r == n {
+            after = n
+        } else if template[r] == '\n' {
+            after = r + 1
+        } else if template[r] == '\r' && r + 1 < n && template[r + 1] == '\n' {
+            after = r + 2
+        }
+        let right_clear = after >= 0
+        var standalone = left_clear && right_clear
+        if tag.kind == t_var() || tag.kind == t_raw() {
+            standalone = false
+        }
+        // The text before the tag; a standalone tag drops its indentation.
+        var text_end = p
+        if standalone {
+            text_end = line_start
+        }
+        if text_end > text_start {
+            let x = emit(&mut t, op_text(), text_start, text_end - text_start, 0, 0, text_start, !marked)
+            marked = template[text_end - 1] != '\n'
+        }
+        var bol = false
+        if !standalone {
+            bol = !marked
+        }
+        // The tag itself.
+        if tag.kind == t_comment() {
+            if bol {
+                let x = emit(&mut t, op_nop(), 0, 0, 0, 0, p, true)
+            }
+        } else if tag.kind == t_delim() {
+            if !read_delimiters(template, tag.start, tag.end, &mut od, &mut cd) {
+                return Result::Err(error_from_code(template, 5, p))
+            }
+            cd_brace = std::bytes_from_str("}")
+            std::append_bytes(&mut cd_brace, &cd)
+            if bol {
+                let x = emit(&mut t, op_nop(), 0, 0, 0, 0, p, true)
+            }
+        } else if tag.kind == t_var() || tag.kind == t_raw() {
+            var name_end = tag.end
+            var bar = -1
+            if options.filters {
+                for i in tag.start..tag.end {
+                    if template[i] == '|' {
+                        bar = i
+                        break
+                    }
+                }
+                if bar >= 0 {
+                    name_end = bar
+                }
+            }
+            let id = add_name(&mut t, template, tag.start, name_end, options.loops, true)
+            if id < 0 {
+                return Result::Err(error_from_code(template, 0 - id, p))
+            }
+            let fstart = len(t.filters)
+            var fcount = 0
+            if bar >= 0 {
+                fcount = parse_filters(&mut t, template, bar + 1, tag.end)
+                if fcount < 0 {
+                    return Result::Err(error_from_code(template, 8, p))
+                }
+            }
+            var raw = 0
+            if tag.kind == t_raw() {
+                raw = 1
+            }
+            let x = emit(&mut t, op_var(), id, raw, fstart, fcount, p, bol)
+        } else if tag.kind == t_section() || tag.kind == t_inverted() {
+            var name_start = tag.start
+            var each = 0
+            var close_start = -1
+            var close_len = 0
+            if options.loops && tag.kind == t_section() {
+                let w = each_prefix(template, tag.start, tag.end)
+                if w >= 0 {
+                    each = 1
+                    name_start = w + 4
+                    close_start = w
+                    close_len = 4
+                }
+            }
+            let id = add_name(&mut t, template, name_start, tag.end, options.loops, true)
+            if id < 0 {
+                return Result::Err(error_from_code(template, 0 - id, p))
+            }
+            if close_start < 0 {
+                close_start = t.names[id].start
+                close_len = t.names[id].len
+            }
+            var op = op_section()
+            var kind = open_section()
+            if tag.kind == t_inverted() {
+                op = op_inverted()
+                kind = open_inverted()
+            }
+            let pc = emit(&mut t, op, id, 0, each, 0, p, bol)
+            push(stack, Open { kind: kind, close_start: close_start, close_len: close_len, pc: pc, pos: p })
+        } else if tag.kind == t_partial() {
+            var name_start = tag.start
+            var dynamic = 0
+            if options.dynamic_names {
+                var i = tag.start
+                while i < tag.end && is_ws(template[i]) {
+                    i = i + 1
+                }
+                if i < tag.end && template[i] == '*' {
+                    dynamic = 1
+                    name_start = i + 1
+                }
+            }
+            let id = add_name(&mut t, template, name_start, tag.end, options.loops, dynamic == 1)
+            if id < 0 {
+                return Result::Err(error_from_code(template, 0 - id, p))
+            }
+            // A standalone tag records where its indentation starts (c) and
+            // how long it is (d); any other tag has c = -1.
+            var indent_from = -1
+            var indent_len = 0
+            if standalone {
+                indent_from = line_start
+                indent_len = p - line_start
+            }
+            let x = emit(&mut t, op_partial(), id, dynamic, indent_from, indent_len, p, bol)
+        } else {
+            // A closing tag.
+            var s = tag.start
+            var e = tag.end
+            while s < e && is_ws(template[s]) {
+                s = s + 1
+            }
+            while e > s && is_ws(template[e - 1]) {
+                e = e - 1
+            }
+            if s == e {
+                return Result::Err(error_from_code(template, 6, p))
+            }
+            if len(stack) == 0 {
+                return Result::Err(error_from_code(template, 4, p))
+            }
+            let top = stack[len(stack) - 1]
+            if !std::bytes_eq(template[s:e], template[top.close_start:top.close_start + top.close_len]) {
+                return Result::Err(error_from_code(template, 3, p))
+            }
+            let popped = pop(stack)
+            if top.kind == open_section() {
+                let pc = emit(&mut t, op_close(), top.pc, 0, 0, 0, p, bol)
+                t.code[top.pc].b = pc
+            } else {
+                let pc = emit(&mut t, op_nop(), 0, 0, 0, 0, p, bol)
+                t.code[top.pc].b = pc
+            }
+        }
+        if standalone {
+            pos = after
+            text_start = after
+            line_start = after
+            scan = after
+            marked = false
+        } else {
+            pos = tag.tag_end
+            text_start = tag.tag_end
+            last_tag_end = tag.tag_end
+            marked = true
+        }
+    }
+    if len(stack) > 0 {
+        return Result::Err(error_from_code(template, 2, stack[len(stack) - 1].pos))
+    }
+    return Result::Ok(t)
+}
+
+// ---------------------------------------------------------------------------
+// Partials
+// ---------------------------------------------------------------------------
+
+/// An empty registry.
+pub fn partials_new() -> Partials {
+    return Partials { index: std::map_new(), names: seq_new(), items: seq_new() }
+}
+
+/// Registers a compiled template under `name`, replacing any template already registered under it. Returns its position in the registry.
+pub fn partials_put(partials: &mut Partials, name: &[u8], template: Template) -> i32 {
+    let at = std::map_index(&partials.index, name)
+    if at >= 0 {
+        let i = partials.index.values[at]
+        partials.items[i] = template
+        return i
+    }
+    let i = len(partials.items)
+    push(partials.items, template)
+    push(partials.names, std::clone_bytes(name))
+    let put = std::map_put(&mut partials.index, name, i)
+    return i
+}
+
+/// Compiles `source` and registers it under `name`. Partials always start with the default `{{` and `}}` delimiters. On an error nothing is registered.
+pub fn partials_add(partials: &mut Partials, name: &str, source: &[u8], options: &Options) -> Result<bool, Error> {
+    let t = compile(source, options)?
+    let key = std::bytes_from_str(name)
+    let i = partials_put(partials, &key, t)
+    return Result::Ok(true)
+}
+
+/// `partials_add` with the name as bytes.
+pub fn partials_add_bytes(partials: &mut Partials, name: &[u8], source: &[u8], options: &Options) -> Result<bool, Error> {
+    let t = compile(source, options)?
+    let i = partials_put(partials, name, t)
+    return Result::Ok(true)
+}
+
+/// Whether a template is registered under `name`.
+pub fn partials_has(partials: &Partials, name: &[u8]) -> bool {
+    return std::map_index(&partials.index, name) >= 0
+}
+
+/// The number of registered templates.
+pub fn partials_len(partials: &Partials) -> i32 {
+    return len(partials.items)
+}
+
+fn find_partial(partials: &Partials, name: &[u8]) -> i32 {
+    let at = std::map_index(&partials.index, name)
+    if at < 0 {
+        return -1
+    }
+    return partials.index.values[at]
+}
+
+// ---------------------------------------------------------------------------
+// Escaping
+// ---------------------------------------------------------------------------
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10 {
+        return '0' + v
+    }
+    return 'A' + (v - 10)
+}
+
+fn url_safe(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+fn push_json_byte(out: &mut bytes, c: u8) {
+    if c == '"' {
+        push(out, '\\')
+        push(out, '"')
+    } else if c == '\\' {
+        push(out, '\\')
+        push(out, '\\')
+    } else if c == '\n' {
+        push(out, '\\')
+        push(out, 'n')
+    } else if c == '\r' {
+        push(out, '\\')
+        push(out, 'r')
+    } else if c == '\t' {
+        push(out, '\\')
+        push(out, 't')
+    } else if c < 32 {
+        push(out, '\\')
+        push(out, 'u')
+        push(out, '0')
+        push(out, '0')
+        push(out, hex_digit(c >> 4))
+        push(out, hex_digit(c & 15))
+    } else {
+        push(out, c)
+    }
+}
+
+// The number of bytes `escape_code` appends for `text`.
+fn escaped_len(text: &[u8], mode: i32) -> i64 {
+    let n = len(text)
+    var total: i64 = n as i64
+    if mode == 1 {
+        return total
+    }
+    if mode == 4 {
+        total = total + 2
+    }
+    for i in 0..n {
+        let c = text[i]
+        if mode == 0 {
+            if c == '&' || c == '\'' {
+                total = total + 4
+            } else if c == '<' || c == '>' {
+                total = total + 3
+            } else if c == '"' {
+                total = total + 5
+            }
+        } else if mode == 2 {
+            if c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' {
+                total = total + 1
+            } else if c < 32 {
+                total = total + 5
+            }
+        } else if mode == 3 {
+            if !url_safe(c) {
+                total = total + 2
+            }
+        } else if c == '\'' {
+            total = total + 3
+        }
+    }
+    return total
+}
+
+fn escape_code(out: &mut bytes, text: &[u8], mode: i32) {
+    let n = len(text)
+    if mode == 1 {
+        std::append_byte_slice(out, text)
+        return
+    }
+    if mode == 0 {
+        var from = 0
+        for i in 0..n {
+            let c = text[i]
+            if c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' {
+                if i > from {
+                    std::append_byte_slice(out, text[from:i])
+                }
+                from = i + 1
+                if c == '&' {
+                    std::append_str(out, "&amp;")
+                } else if c == '<' {
+                    std::append_str(out, "&lt;")
+                } else if c == '>' {
+                    std::append_str(out, "&gt;")
+                } else if c == '"' {
+                    std::append_str(out, "&quot;")
+                } else {
+                    std::append_str(out, "&#39;")
+                }
+            }
+        }
+        if n > from {
+            std::append_byte_slice(out, text[from:n])
+        }
+        return
+    }
+    if mode == 2 {
+        for i in 0..n {
+            push_json_byte(out, text[i])
+        }
+        return
+    }
+    if mode == 3 {
+        for i in 0..n {
+            let c = text[i]
+            if url_safe(c) {
+                push(out, c)
+            } else {
+                push(out, '%')
+                push(out, hex_digit(c >> 4))
+                push(out, hex_digit(c & 15))
+            }
+        }
+        return
+    }
+    push(out, '\'')
+    for i in 0..n {
+        let c = text[i]
+        if c == '\'' {
+            std::append_str(out, "'\\''")
+        } else {
+            push(out, c)
+        }
+    }
+    push(out, '\'')
+}
+
+/// Appends `text` to `out` escaped as `mode` says: `Html` replaces `& < > " '` with `&amp; &lt; &gt; &quot; &#39;`; `Off` copies; `Json` escapes for the inside of a JSON string (`"`, `\` and control characters; no quotes are added); `Url` percent-encodes every byte but `A-Z a-z 0-9 - . _ ~`; `Shell` writes one single-quoted POSIX shell word, with each `'` as `'\''`.
+pub fn escape(out: &mut bytes, text: &[u8], mode: Escape) {
+    escape_code(out, text, esc_code(mode))
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+fn missing() -> Val {
+    return Val { kind: 0, node: -1, n: 0 }
+}
+
+// Resolves a name against the context stack.
+fn lookup(tpl: &Template, doc: &Document, st: &State, id: i32) -> Val {
+    let nm = tpl.names[id]
+    let top = len(st.ctx) - 1
+    if nm.special == n_dot() {
+        let node = st.ctx[top].node
+        if kcode(doc, node) == k_missing() {
+            return missing()
+        }
+        return Val { kind: v_node(), node: node, n: 0 }
+    }
+    if nm.special != 0 {
+        var i = top
+        while i >= 0 {
+            if st.ctx[i].iter != 0 {
+                let c = st.ctx[i]
+                if nm.special == n_index() {
+                    return Val { kind: v_int(), node: -1, n: c.index }
+                }
+                if nm.special == n_first() {
+                    var b = 0
+                    if c.index == 0 {
+                        b = 1
+                    }
+                    return Val { kind: v_bool(), node: -1, n: b }
+                }
+                if nm.special == n_last() {
+                    var b = 0
+                    if c.index == c.count - 1 {
+                        b = 1
+                    }
+                    return Val { kind: v_bool(), node: -1, n: b }
+                }
+                if nm.special == n_key() {
+                    if c.iter == 2 {
+                        return Val { kind: v_key(), node: c.container, n: c.index }
+                    }
+                    return Val { kind: v_int(), node: -1, n: c.index }
+                }
+                return missing()
+            }
+            i = i - 1
+        }
+        return missing()
+    }
+    let p0 = tpl.parts[nm.part_start]
+    var node = -1
+    var i = top
+    while i >= 0 {
+        let g = jasper::get_bytes(doc, st.ctx[i].node, tpl.src[p0.start:p0.start + p0.len])
+        if g >= 0 {
+            node = g
+            break
+        }
+        i = i - 1
+    }
+    if node < 0 {
+        return missing()
+    }
+    for k in 1..nm.part_count {
+        let pk = tpl.parts[nm.part_start + k]
+        node = jasper::get_bytes(doc, node, tpl.src[pk.start:pk.start + pk.len])
+        if node < 0 {
+            return missing()
+        }
+    }
+    return Val { kind: v_node(), node: node, n: 0 }
+}
+
+// Whether a section on `v` is rendered. An array counts as truthy here when
+// it has elements.
+fn truthy(doc: &Document, v: Val, js: bool) -> bool {
+    if v.kind == v_missing() {
+        return false
+    }
+    if v.kind == v_bool() {
+        return v.n != 0
+    }
+    if v.kind == v_int() {
+        return !js || v.n != 0
+    }
+    if v.kind == v_key() {
+        return true
+    }
+    let k = kcode(doc, v.node)
+    if k == k_missing() || k == k_null() {
+        return false
+    }
+    if k == k_bool() {
+        match jasper::as_bool(doc, v.node) {
+            Some(b) => { return b }
+            None => { return false }
+        }
+    }
+    if k == k_array() {
+        return jasper::array_len(doc, v.node) > 0
+    }
+    if js {
+        if k == k_string() {
+            return jasper::string_len(doc, v.node) > 0
+        }
+        if k == k_integer() || k == k_float() {
+            match jasper::as_f64(doc, v.node) {
+                Some(x) => { return x != 0.0 }
+                None => { return true }
+            }
+        }
+    }
+    return true
+}
+
+// Appends the text a value interpolates as.
+fn append_value(doc: &Document, v: Val, tmp: &mut bytes) {
+    if v.kind == v_bool() {
+        if v.n != 0 {
+            std::append_str(tmp, "true")
+        } else {
+            std::append_str(tmp, "false")
+        }
+        return
+    }
+    if v.kind == v_int() {
+        std::append_i64_decimal(tmp, v.n as i64)
+        return
+    }
+    if v.kind == v_key() {
+        let got = jasper::object_key_at(doc, v.node, v.n, tmp)
+        return
+    }
+    if v.kind != v_node() {
+        return
+    }
+    let k = kcode(doc, v.node)
+    if k == k_string() {
+        let got = jasper::string_copy(doc, v.node, tmp)
+    } else if k == k_integer() || k == k_float() {
+        let got = jasper::number_text(doc, v.node, tmp)
+    } else if k == k_bool() {
+        match jasper::as_bool(doc, v.node) {
+            Some(b) => {
+                if b {
+                    std::append_str(tmp, "true")
+                } else {
+                    std::append_str(tmp, "false")
+                }
+            }
+            None => { }
+        }
+    } else if k == k_array() || k == k_object() {
+        let before = len(tmp)
+        if !jasper::to_compact(doc, v.node, tmp) {
+            while len(tmp) > before {
+                let dropped = pop(tmp)
+            }
+        }
+    }
+}
+
+// Appends a value as JSON text.
+fn append_json(doc: &Document, v: Val, tmp: &mut bytes) {
+    if v.kind == v_missing() {
+        std::append_str(tmp, "null")
+        return
+    }
+    if v.kind == v_bool() || v.kind == v_int() {
+        append_value(doc, v, tmp)
+        return
+    }
+    if v.kind == v_key() {
+        var key: bytes = seq_new()
+        let got = jasper::object_key_at(doc, v.node, v.n, &mut key)
+        push(tmp, '"')
+        for i in 0..len(key) {
+            push_json_byte(tmp, key[i])
+        }
+        push(tmp, '"')
+        return
+    }
+    let before = len(tmp)
+    if !jasper::to_compact(doc, v.node, tmp) {
+        while len(tmp) > before {
+            let dropped = pop(tmp)
+        }
+        std::append_str(tmp, "null")
+    }
+}
+
+// The number of characters (UTF-8 lead bytes) in tmp[s:e].
+fn count_chars(tmp: &bytes, s: i32, e: i32) -> i32 {
+    var count = 0
+    for i in s..e {
+        if (tmp[i] & 192) != 128 {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+fn make_render_error(tpl: &Template, ti: i32, partials: &Partials, kind: RenderErrorKind, ins: Instr) -> RenderError {
+    let at = make_error(&tpl.src, ErrorKind::UnclosedTag, ins.pos)
+    var name: bytes = seq_new()
+    if ins.op == op_var() || ins.op == op_section() || ins.op == op_inverted() || ins.op == op_partial() {
+        let nm = tpl.names[ins.a]
+        std::append_byte_slice(&mut name, tpl.src[nm.start:nm.start + nm.len])
+    }
+    var template: bytes = seq_new()
+    if ti >= 0 && ti < len(partials.names) {
+        std::append_bytes(&mut template, &partials.names[ti])
+    }
+    return RenderError { kind: kind, line: at.line, column: at.column, name: name, template: template }
+}
+
+fn has_room(st: &State, out: &bytes, n: i64) -> bool {
+    return (len(out) as i64) + n <= st.limit
+}
+
+fn pop_frame(st: &mut State) {
+    match pop(st.frames) {
+        Some(f) => {
+            while len(st.indent) > f.keep_indent {
+                let dropped = pop(st.indent)
+            }
+        }
+        None => { }
+    }
+}
+
+// Runs the filters of a variable tag. The text is tmp[ts:te]; returns te and
+// writes ts to `*ts_out`.
+fn run_filters(tpl: &Template, doc: &Document, v: Val, ins: Instr, tmp: &mut bytes, ts_out: &mut i32) -> i32 {
+    var ts = len(tmp)
+    var te = ts
+    var is_text = false
+    for fi in ins.c..ins.c + ins.d {
+        let f = tpl.filters[fi]
+        if f.kind == f_default() {
+            if !is_text {
+                var empty = v.kind == v_missing()
+                if v.kind == v_node() {
+                    let k = kcode(doc, v.node)
+                    empty = k == k_null() || k == k_missing() || (k == k_string() && jasper::string_len(doc, v.node) == 0)
+                }
+                if empty {
+                    ts = len(tmp)
+                    std::append_byte_slice(tmp, tpl.fargs[f.arg_start:f.arg_start + f.arg_len])
+                    te = len(tmp)
+                    is_text = true
+                }
+            } else if te == ts {
+                ts = len(tmp)
+                std::append_byte_slice(tmp, tpl.fargs[f.arg_start:f.arg_start + f.arg_len])
+                te = len(tmp)
+            }
+        } else if f.kind == f_length() {
+            var count = 0
+            if is_text {
+                count = count_chars(tmp, ts, te)
+            } else if v.kind == v_node() && kcode(doc, v.node) == k_array() {
+                count = jasper::array_len(doc, v.node)
+            } else if v.kind == v_node() && kcode(doc, v.node) == k_object() {
+                count = jasper::object_len(doc, v.node)
+            } else {
+                ts = len(tmp)
+                append_value(doc, v, tmp)
+                te = len(tmp)
+                count = count_chars(tmp, ts, te)
+            }
+            ts = len(tmp)
+            std::append_i64_decimal(tmp, count as i64)
+            te = len(tmp)
+            is_text = true
+        } else if f.kind == f_json() {
+            if is_text {
+                let s = ts
+                let e = te
+                ts = len(tmp)
+                push(tmp, '"')
+                for i in s..e {
+                    let c = tmp[i]
+                    push_json_byte(tmp, c)
+                }
+                push(tmp, '"')
+                te = len(tmp)
+            } else {
+                ts = len(tmp)
+                append_json(doc, v, tmp)
+                te = len(tmp)
+                is_text = true
+            }
+        } else {
+            if !is_text {
+                ts = len(tmp)
+                append_value(doc, v, tmp)
+                te = len(tmp)
+                is_text = true
+            }
+            if f.kind == f_upper() {
+                for i in ts..te {
+                    let c = tmp[i]
+                    if c >= 'a' && c <= 'z' {
+                        tmp[i] = c - 32
+                    }
+                }
+            } else if f.kind == f_lower() {
+                for i in ts..te {
+                    let c = tmp[i]
+                    if c >= 'A' && c <= 'Z' {
+                        tmp[i] = c + 32
+                    }
+                }
+            } else if f.kind == f_trim() {
+                while ts < te && is_ws(tmp[ts]) {
+                    ts = ts + 1
+                }
+                while te > ts && is_ws(tmp[te - 1]) {
+                    te = te - 1
+                }
+            } else if f.kind == f_truncate() {
+                var seen = 0
+                var i = ts
+                while i < te {
+                    if (tmp[i] & 192) != 128 {
+                        if seen == f.n {
+                            break
+                        }
+                        seen = seen + 1
+                    }
+                    i = i + 1
+                }
+                te = i
+            }
+        }
+    }
+    if !is_text {
+        ts = len(tmp)
+        append_value(doc, v, tmp)
+        te = len(tmp)
+    }
+    *ts_out = ts
+    return te
+}
+
+fn has_default(tpl: &Template, ins: Instr) -> bool {
+    for fi in ins.c..ins.c + ins.d {
+        if tpl.filters[fi].kind == f_default() {
+            return true
+        }
+    }
+    return false
+}
+
+// Executes the top frame, whose code is in `tpl`, until it ends or calls
+// another template.
+fn run(tpl: &Template, ti: i32, doc: &Document, partials: &Partials, o: &RenderOptions, st: &mut State, tmp: &mut bytes, out: &mut bytes) -> Result<bool, RenderError> {
+    let fi = len(st.frames) - 1
+    let frame = st.frames[fi]
+    var pc = frame.pc
+    let end = frame.end
+    let ind_s = frame.indent_start
+    let ind_n = frame.indent_len
+    while pc < end {
+        let ins = tpl.code[pc]
+        st.steps = st.steps + 1
+        if st.steps > o.max_steps {
+            return Result::Err(make_render_error(tpl, ti, partials, RenderErrorKind::StepLimit, ins))
+        }
+        if ins.op == op_text() {
+            if ind_n == 0 {
+                if !has_room(st, out, ins.b as i64) {
+                    return Result::Err(make_render_error(tpl, ti, partials, RenderErrorKind::OutputLimit, ins))
+                }
+                std::append_byte_slice(out, tpl.src[ins.a:ins.a + ins.b])
+            } else {
+                // Inside an indented partial: indent each line that starts
+                // in this text.
+                var i = ins.a
+                let e = ins.a + ins.b
+                var indent = ins.bol
+                while i < e {
+                    var j = i
+                    while j < e && tpl.src[j] != '\n' {
+                        j = j + 1
+                    }
+                    if j < e {
+                        j = j + 1
+                    }
+                    var need = (j - i) as i64
+                    if indent {
+                        need = need + (ind_n as i64)
+                    }
+                    if !has_room(st, out, need) {
+                        return Result::Err(make_render_error(tpl, ti, partials, RenderErrorKind::OutputLimit, ins))
+                    }
+                    if indent {
+                        std::append_byte_slice(out, st.indent[ind_s:ind_s + ind_n])
+                    }
+                    std::append_byte_slice(out, tpl.src[i:j])
+                    i = j
+                    indent = true
+                }
+            }
+            pc = pc + 1
+            continue
+        }
+        if ins.bol && ind_n > 0 {
+            if !has_room(st, out, ind_n as i64) {
+                return Result::Err(make_render_error(tpl, ti, partials, RenderErrorKind::OutputLimit, ins))
+            }
+            std::append_byte_slice(out, st.indent[ind_s:ind_s + ind_n])
+        }
+        if ins.op == op_var() {
+            let v = lookup(tpl, doc, st, ins.a)
+            if v.kind == v_missing() && o.strict {
+                if ins.d == 0 || !has_default(tpl, ins) {
+                    return Result::Err(make_render_error(tpl, ti, partials, RenderErrorKind::MissingVariable, ins))
+                }
+            }
+            if len(tmp) > 65536 {
+                *tmp = seq_new()
+            }
+            var ts = len(tmp)
+            var te = ts
+            if ins.d == 0 {
+                append_value(doc, v, tmp)
+                te = len(tmp)
+            } else {
+                te = run_filters(tpl, doc, v, ins, tmp, &mut ts)
+            }
+            var mode = st.esc
+            if ins.b == 1 {
+                mode = 1
+            }
+            var need = (te - ts) as i64
+            if mode != 1 && !has_room(st, out, need * 6 + 2) {
+                need = escaped_len(tmp[ts:te], mode)
+            }
+            if !has_room(st, out, need) {
+                return Result::Err(make_render_error(tpl, ti, partials, RenderErrorKind::OutputLimit, ins))
+            }
+            escape_code(out, tmp[ts:te], mode)
+            pc = pc + 1
+            continue
+        }
+        if ins.op == op_section() {
+            let v = lookup(tpl, doc, st, ins.a)
+            var entered = false
+            if v.kind == v_node() {
+                let k = kcode(doc, v.node)
+                if k == k_array() {
+                    let count = jasper::array_len(doc, v.node)
+                    if count > 0 {
+                        push(st.ctx, Ctx { node: jasper::array_at(doc, v.node, 0), iter: 1, container: v.node, index: 0, count: count })
+                        entered = true
+                    }
+                } else if k == k_object() && ins.c == 1 {
+                    let count = jasper::object_len(doc, v.node)
+                    if count > 0 {
+                        push(st.ctx, Ctx { node: jasper::object_value_at(doc, v.node, 0), iter: 2, container: v.node, index: 0, count: count })
+                        entered = true
+                    }
+                } else if truthy(doc, v, o.js_truthiness) {
+                    push(st.ctx, Ctx { node: v.node, iter: 0, container: -1, index: 0, count: 0 })
+                    entered = true
+                }
+            } else if truthy(doc, v, o.js_truthiness) {
+                let same = st.ctx[len(st.ctx) - 1].node
+                push(st.ctx, Ctx { node: same, iter: 0, container: -1, index: 0, count: 0 })
+                entered = true
+            }
+            if entered {
+                pc = pc + 1
+            } else {
+                pc = ins.b + 1
+            }
+            continue
+        }
+        if ins.op == op_close() {
+            let ci = len(st.ctx) - 1
+            let c = st.ctx[ci]
+            if c.iter != 0 && c.index + 1 < c.count {
+                var next = -1
+                if c.iter == 1 {
+                    next = jasper::array_at(doc, c.container, c.index + 1)
+                } else {
+                    next = jasper::object_value_at(doc, c.container, c.index + 1)
+                }
+                st.ctx[ci].node = next
+                st.ctx[ci].index = c.index + 1
+                pc = ins.a + 1
+            } else {
+                if ci > 0 {
+                    let dropped = pop(st.ctx)
+                }
+                pc = pc + 1
+            }
+            continue
+        }
+        if ins.op == op_inverted() {
+            let v = lookup(tpl, doc, st, ins.a)
+            if truthy(doc, v, o.js_truthiness) {
+                pc = ins.b + 1
+            } else {
+                pc = pc + 1
+            }
+            continue
+        }
+        if ins.op == op_partial() {
+            var target = -1
+            let nm = tpl.names[ins.a]
+            if ins.b == 1 {
+                let v = lookup(tpl, doc, st, ins.a)
+                if v.kind == v_node() && kcode(doc, v.node) == k_string() {
+                    var key: bytes = seq_new()
+                    let got = jasper::string_copy(doc, v.node, &mut key)
+                    target = find_partial(partials, &key)
+                }
+            } else {
+                target = find_partial(partials, tpl.src[nm.start:nm.start + nm.len])
+            }
+            if target < 0 {
+                if o.missing_partial_is_error {
+                    return Result::Err(make_render_error(tpl, ti, partials, RenderErrorKind::MissingPartial, ins))
+                }
+                pc = pc + 1
+                continue
+            }
+            if len(st.frames) >= o.max_depth {
+                return Result::Err(make_render_error(tpl, ti, partials, RenderErrorKind::DepthExceeded, ins))
+            }
+            // A standalone tag passes on the indentation of the template it
+            // is in followed by its own; any other tag passes none.
+            let keep_indent = len(st.indent)
+            var new_ind_n = 0
+            if ins.c >= 0 {
+                for k in ind_s..ind_s + ind_n {
+                    let b = st.indent[k]
+                    push(st.indent, b)
+                }
+                std::append_byte_slice(&mut st.indent, tpl.src[ins.c:ins.c + ins.d])
+                new_ind_n = len(st.indent) - keep_indent
+            }
+            st.frames[fi].pc = pc + 1
+            let callee = &partials.items[target]
+            push(st.frames, Frame { tpl: target, pc: 0, end: len(callee.code), indent_start: keep_indent, indent_len: new_ind_n, keep_indent: keep_indent })
+            return Result::Ok(true)
+        }
+        // op_nop
+        pc = pc + 1
+    }
+    pop_frame(st)
+    return Result::Ok(true)
+}
+
+/// Renders `template` with the data at node `root` of `doc`, appending to `out`, with the default `render_options()`. See `render_with`.
+pub fn render(template: &Template, doc: &Document, root: i32, partials: &Partials, out: &mut bytes) -> Result<bool, RenderError> {
+    let o = render_options()
+    return render_with(template, doc, root, partials, &o, out)
+}
+
+/// Renders `template` with the data at node `root` of `doc` (0 for the whole document), appending to `out`. `{{> name}}` tags are looked up in `partials`. On an error, `out` keeps what was written before it. A `root` that names no node is rendered as `null`. `max_output` bounds the bytes this call appends, `max_depth` the partials open at once, and `max_steps` the instructions executed.
+pub fn render_with(template: &Template, doc: &Document, root: i32, partials: &Partials, options: &RenderOptions, out: &mut bytes) -> Result<bool, RenderError> {
+    var limit = (len(out) as i64) + options.max_output
+    if options.max_output < 0 {
+        limit = len(out) as i64
+    }
+    if limit > 2147483647 || limit < 0 {
+        limit = 2147483647
+    }
+    var st = State {
+        frames: seq_new(),
+        ctx: seq_new(),
+        indent: seq_new(),
+        steps: 0,
+        limit: limit,
+        esc: esc_code(options.escape),
+    }
+    var tmp: bytes = seq_new()
+    push(st.ctx, Ctx { node: root, iter: 0, container: -1, index: 0, count: 0 })
+    push(st.frames, Frame { tpl: -1, pc: 0, end: len(template.code), indent_start: 0, indent_len: 0, keep_indent: 0 })
+    while len(st.frames) > 0 {
+        let ti = st.frames[len(st.frames) - 1].tpl
+        if ti < 0 {
+            let more = run(template, -1, doc, partials, options, &mut st, &mut tmp, out)?
+        } else {
+            let more = run(&partials.items[ti], ti, doc, partials, options, &mut st, &mut tmp, out)?
+        }
+    }
+    return Result::Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Introspection
+// ---------------------------------------------------------------------------
+
+// Appends the distinct names of the instructions that `which` selects, in
+// the order of first use.
+fn collect_names(tpl: &Template, which: i32) -> [bytes] {
+    var out: [bytes] = seq_new()
+    var seen: Map<i32> = std::map_new()
+    for i in 0..len(tpl.code) {
+        let ins = tpl.code[i]
+        var take = false
+        if which == 0 {
+            take = ins.op == op_var() || (ins.op == op_partial() && ins.b == 1)
+        } else if which == 1 {
+            take = ins.op == op_section() || ins.op == op_inverted()
+        } else if which == 2 {
+            take = ins.op == op_partial() && ins.b == 0
+        }
+        if take {
+            let nm = tpl.names[ins.a]
+            let name = tpl.src[nm.start:nm.start + nm.len]
+            if std::map_index(&seen, name) < 0 {
+                let put = std::map_put(&mut seen, name, 1)
+                push(out, std::clone_bytes(name))
+            }
+        }
+    }
+    return out
+}
+
+/// The distinct names that the template interpolates (`{{name}}`, `{{{name}}}`, `{{& name}}`, and the variable of a dynamic `{{>*name}}`), as written (`a.b`, `.`, `@index`), in order of first use. Names inside sections are included; what they resolve against depends on the data.
+pub fn variable_names(template: &Template) -> [bytes] {
+    return collect_names(template, 0)
+}
+
+/// The distinct names that the template opens a section or an inverted section on, in order of first use.
+pub fn section_names(template: &Template) -> [bytes] {
+    return collect_names(template, 1)
+}
+
+/// The distinct partial names the template includes with `{{> name}}`, in order of first use. Dynamic names are reported by `variable_names` instead.
+pub fn partial_names(template: &Template) -> [bytes] {
+    return collect_names(template, 2)
+}
+
+/// The number of instructions in the compiled template.
+pub fn instruction_count(template: &Template) -> i32 {
+    return len(template.code)
+}

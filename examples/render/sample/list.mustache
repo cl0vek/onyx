@@ -1,0 +1,1 @@
+{{#each env}}{{@key | upper}}={{. | json}}{{^@last}}, {{/@last}}{{/each}}

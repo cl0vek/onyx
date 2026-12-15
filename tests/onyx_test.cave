@@ -1,0 +1,2020 @@
+// Tests for Onyx. Run from the package directory:
+//
+//     cave test tests/onyx_test.cave --dep onyx=src --dep jasper=../jasper/src
+//
+// The first part is written by hand: the API, every error kind, the
+// extensions, the limits, and inputs that are truncated, mutated or large.
+// The second part has one test per case of the Mustache specification,
+// generated from spec-format JSON files; see the comment above it.
+
+use std::Option
+use std::Result
+use onyx::Escape
+use onyx::Options
+use onyx::RenderOptions
+use onyx::Partials
+use onyx::ErrorKind
+use onyx::RenderErrorKind
+use jasper::Document
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn ek(k: ErrorKind) -> i32 {
+    match k {
+        UnclosedTag => { return 1 }
+        UnclosedSection => { return 2 }
+        MismatchedClose => { return 3 }
+        UnopenedSection => { return 4 }
+        BadDelimiter => { return 5 }
+        EmptyName => { return 6 }
+        IllegalContent => { return 7 }
+        BadFilter => { return 8 }
+    }
+}
+
+fn rk(k: RenderErrorKind) -> i32 {
+    match k {
+        MissingVariable => { return 1 }
+        MissingPartial => { return 2 }
+        DepthExceeded => { return 3 }
+        OutputLimit => { return 4 }
+        StepLimit => { return 5 }
+    }
+}
+
+// Compares and reports a difference on stderr.
+fn same(got: &bytes, want: &str) -> bool {
+    if std::bytes_eq_str(got, want) {
+        return true
+    }
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "  got:  [")
+    std::append_bytes(&mut msg, got)
+    std::append_str(&mut msg, "]\n  want: [")
+    std::append_str(&mut msg, want)
+    std::append_str(&mut msg, "]\n")
+    let w = fs::write_all(2, &msg)
+    return false
+}
+
+fn doc_of(json: &str) -> Document {
+    let text = std::bytes_from_str(json)
+    match jasper::parse(&text) {
+        Ok(doc) => { return doc }
+        Err(e) => {
+            let w = fs::write_str(2, "  bad JSON in a test\n")
+            return jasper::new_document()
+        }
+    }
+}
+
+fn add(p: &mut Partials, name: &str, src: &str, copts: &Options) -> bool {
+    let b = std::bytes_from_str(src)
+    match onyx::partials_add(p, name, &b, copts) {
+        Ok(ok) => { return true }
+        Err(e) => { return false }
+    }
+}
+
+// Renders and returns the output, or `compile: ...` / `render: ...` with the
+// error's description.
+fn run_full(tpl: &str, data: &str, copts: &Options, ropts: &RenderOptions, partials: &Partials) -> bytes {
+    let doc = doc_of(data)
+    let src = std::bytes_from_str(tpl)
+    var out: bytes = seq_new()
+    match onyx::compile(&src, copts) {
+        Ok(t) => {
+            match onyx::render_with(&t, &doc, 0, partials, ropts, &mut out) {
+                Ok(done) => { return out }
+                Err(e) => {
+                    var msg = std::bytes_from_str("render: ")
+                    onyx::append_render_error(&mut msg, &e)
+                    return msg
+                }
+            }
+        }
+        Err(e) => {
+            var msg = std::bytes_from_str("compile: ")
+            onyx::append_error(&mut msg, e)
+            return msg
+        }
+    }
+}
+
+// Default options, no partials.
+fn rd(tpl: &str, data: &str) -> bytes {
+    let p = onyx::partials_new()
+    return run_full(tpl, data, &onyx::options(), &onyx::render_options(), &p)
+}
+
+// Every compile option on.
+fn rx(tpl: &str, data: &str) -> bytes {
+    let p = onyx::partials_new()
+    return run_full(tpl, data, &onyx::options_all(), &onyx::render_options(), &p)
+}
+
+// Strict mode, every compile option on.
+fn rs(tpl: &str, data: &str) -> bytes {
+    let p = onyx::partials_new()
+    var o = onyx::render_options()
+    o.strict = true
+    return run_full(tpl, data, &onyx::options_all(), &o, &p)
+}
+
+fn resc(tpl: &str, data: &str, mode: Escape) -> bytes {
+    let p = onyx::partials_new()
+    var o = onyx::render_options()
+    o.escape = mode
+    return run_full(tpl, data, &onyx::options(), &o, &p)
+}
+
+fn compile_kind(tpl: &str, copts: &Options) -> i32 {
+    let src = std::bytes_from_str(tpl)
+    match onyx::compile(&src, copts) {
+        Ok(t) => { return 0 }
+        Err(e) => { return ek(e.kind) }
+    }
+}
+
+fn names_are(got: &[bytes], want: &str) -> bool {
+    var joined: bytes = seq_new()
+    for i in 0..len(got) {
+        if i > 0 {
+            push(joined, ',')
+        }
+        std::append_bytes(&mut joined, &got[i])
+    }
+    return same(&joined, want)
+}
+
+// Splits `text` at each backtick.
+fn pieces_of(text: &str) -> [bytes] {
+    var out: [bytes] = seq_new()
+    var cur: bytes = seq_new()
+    for i in 0..len(text) {
+        let c = text[i]
+        if c == '`' {
+            push(out, cur)
+            cur = seq_new()
+        } else {
+            push(cur, c)
+        }
+    }
+    push(out, cur)
+    return out
+}
+
+fn esc(text: &str, mode: Escape) -> bytes {
+    var out: bytes = seq_new()
+    let b = std::bytes_from_str(text)
+    onyx::escape(&mut out, &b, mode)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The API
+// ---------------------------------------------------------------------------
+
+fn test_hello() -> bool {
+    return same(&rd("Hello, {{name}}!", "{\"name\": \"World\"}"), "Hello, World!")
+}
+
+fn test_render_appends() -> bool {
+    let doc = doc_of("{\"a\": 1}")
+    let src = std::bytes_from_str("[{{a}}]")
+    var out = std::bytes_from_str("before ")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            match onyx::render(&t, &doc, 0, &p, &mut out) {
+                Ok(done) => { return same(&out, "before [1]") }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_render_many_times() -> bool {
+    let src = std::bytes_from_str("{{#items}}{{.}};{{/items}}")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            var ok = true
+            for i in 0..3 {
+                var json = std::bytes_from_str("{\"items\": [")
+                for k in 0..i + 1 {
+                    if k > 0 {
+                        push(json, ',')
+                    }
+                    std::append_i64_decimal(&mut json, k as i64)
+                }
+                std::append_str(&mut json, "]}")
+                match jasper::parse(&json) {
+                    Ok(doc) => {
+                        var out: bytes = seq_new()
+                        match onyx::render(&t, &doc, 0, &p, &mut out) {
+                            Ok(done) => {
+                                if i == 0 { ok = same(&out, "0;") && ok }
+                                if i == 1 { ok = same(&out, "0;1;") && ok }
+                                if i == 2 { ok = same(&out, "0;1;2;") && ok }
+                            }
+                            Err(e) => { ok = false }
+                        }
+                    }
+                    Err(e) => { ok = false }
+                }
+            }
+            return ok
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_render_from_inner_root() -> bool {
+    let doc = doc_of("{\"user\": {\"name\": \"ann\"}, \"name\": \"root\"}")
+    let src = std::bytes_from_str("{{name}}")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            var out: bytes = seq_new()
+            let user = jasper::get(&doc, 0, "user")
+            match onyx::render(&t, &doc, user, &p, &mut out) {
+                Ok(done) => { return same(&out, "ann") }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_render_root_that_names_nothing() -> bool {
+    let doc = doc_of("{\"a\": 1}")
+    let src = std::bytes_from_str("[{{a}}{{.}}{{#a}}x{{/a}}{{^a}}y{{/a}}]")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            var out: bytes = seq_new()
+            match onyx::render(&t, &doc, -1, &p, &mut out) {
+                Ok(done) => {
+                    var out2: bytes = seq_new()
+                    match onyx::render(&t, &doc, 999, &p, &mut out2) {
+                        Ok(d2) => { return same(&out, "[y]") && same(&out2, "[y]") }
+                        Err(e) => { return false }
+                    }
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_template_outlives_source() -> bool {
+    var t = onyx::compile(&std::bytes_from_str("x"), &onyx::options())
+    var src = std::bytes_from_str("{{a}}-{{b}}")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(tpl) => {
+            src = std::bytes_from_str("garbage garbage garbage")
+            let doc = doc_of("{\"a\": 1, \"b\": 2}")
+            let p = onyx::partials_new()
+            var out: bytes = seq_new()
+            match onyx::render(&tpl, &doc, 0, &p, &mut out) {
+                Ok(done) => { return same(&out, "1-2") }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_instruction_count() -> bool {
+    let src = std::bytes_from_str("a{{b}}c{{#d}}e{{/d}}")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => { return onyx::instruction_count(&t) == 6 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_empty_template() -> bool {
+    return same(&rd("", "{}"), "")
+}
+
+fn test_text_only() -> bool {
+    return same(&rd("plain text\nwith } and { and }}", "{}"), "plain text\nwith } and { and }}")
+}
+
+// ---------------------------------------------------------------------------
+// Interpolation
+// ---------------------------------------------------------------------------
+
+fn test_integers() -> bool {
+    return same(&rd("{{a}} {{b}} {{c}} {{d}}", "{\"a\": 0, \"b\": -42, \"c\": 9223372036854775807, \"d\": -9223372036854775808}"), "0 -42 9223372036854775807 -9223372036854775808")
+}
+
+fn test_floats_keep_their_digits() -> bool {
+    return same(&rd("{{a}} {{b}} {{c}} {{d}} {{e}}", "{\"a\": 1.50, \"b\": 1e3, \"c\": -0, \"d\": 0.1, \"e\": 123456789012345678901234567890}"), "1.50 1e3 -0 0.1 123456789012345678901234567890")
+}
+
+fn test_booleans_and_null() -> bool {
+    return same(&rd("[{{t}}|{{f}}|{{n}}|{{{t}}}]", "{\"t\": true, \"f\": false, \"n\": null}"), "[true|false||true]")
+}
+
+fn test_array_and_object_as_json() -> bool {
+    return same(&rd("{{a}} {{{o}}}", "{\"a\": [1, \"x\"], \"o\": {\"k\": [true, null]}}"), "[1,&quot;x&quot;] {\"k\":[true,null]}")
+}
+
+fn test_html_escaping() -> bool {
+    return same(&rd("{{a}}", "{\"a\": \"<a href=\\\"x\\\">Tom & Jerry's</a>\"}"), "&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#39;s&lt;/a&gt;")
+}
+
+fn test_raw_forms() -> bool {
+    return same(&rd("{{{a}}} {{&a}} {{& a }} {{{ a }}}", "{\"a\": \"<&>\"}"), "<&> <&> <&> <&>")
+}
+
+fn test_utf8_passes_through() -> bool {
+    return same(&rd("{{a}} – {{b}}", "{\"a\": \"café\", \"b\": \"日本語 😀\"}"), "café – 日本語 😀")
+}
+
+fn test_missing_is_empty() -> bool {
+    return same(&rd("[{{a}}{{a.b}}{{{c}}}{{&d}}]", "{}"), "[]")
+}
+
+fn test_dotted_names() -> bool {
+    let data = "{\"a\": {\"b\": {\"c\": \"deep\"}}, \"x\": {\"y\": null}}"
+    return same(&rd("{{a.b.c}}|{{a.b.z}}|{{x.y}}|{{x.y.z}}|{{a.b}}", &data), "deep||||{&quot;c&quot;:&quot;deep&quot;}")
+}
+
+fn test_dotted_name_first_part_decides() -> bool {
+    // `b` is found in the inner context, so `b.c` does not look further out.
+    return same(&rd("{{#a}}[{{b.c}}]{{/a}}", "{\"a\": {\"b\": {}}, \"b\": {\"c\": \"ERROR\"}}"), "[]")
+}
+
+fn test_key_with_null_value_stops_search() -> bool {
+    return same(&rd("{{#inner}}[{{v}}]{{/inner}}", "{\"v\": \"outer\", \"inner\": {\"v\": null}}"), "[]")
+}
+
+fn test_implicit_iterator_on_root() -> bool {
+    return same(&rd("{{.}}/{{{.}}}", "\"<x>\""), "&lt;x&gt;/<x>")
+}
+
+fn test_names_with_odd_bytes() -> bool {
+    return same(&rd("{{a-b}} {{a|b}} {{é}} {{1}}", "{\"a-b\": 1, \"a|b\": 2, \"é\": 3, \"1\": 4}"), "1 2 3 4")
+}
+
+fn test_name_with_space_is_rejected() -> bool {
+    return same(&rd("ab\n  {{a b}}", "{}"), "compile: line 2, column 3: illegal content in a tag")
+}
+
+fn test_empty_dotted_parts_are_rejected() -> bool {
+    let o = onyx::options()
+    return compile_kind("{{a..b}}", &o) == 7 && compile_kind("{{.a}}", &o) == 7 && compile_kind("{{a.}}", &o) == 7 && compile_kind("{{#a.}}{{/a.}}", &o) == 7
+}
+
+fn test_whitespace_inside_tags() -> bool {
+    return same(&rd("{{ a }}{{\ta\t}}{{\na\n}}{{# s }}x{{/ s }}{{^ m }}y{{/ m }}", "{\"a\": 1, \"s\": true}"), "111xy")
+}
+
+// ---------------------------------------------------------------------------
+// Sections
+// ---------------------------------------------------------------------------
+
+fn test_falsey_values() -> bool {
+    return same(&rd("{{#f}}F{{/f}}{{#n}}N{{/n}}{{#m}}M{{/m}}{{#e}}E{{/e}}", "{\"f\": false, \"n\": null, \"e\": []}"), "")
+}
+
+fn test_truthy_values() -> bool {
+    return same(&rd("{{#z}}0{{/z}}{{#s}}s{{/s}}{{#o}}o{{/o}}{{#zs}}z{{/zs}}{{#fl}}f{{/fl}}", "{\"z\": 0, \"s\": \"\", \"o\": {}, \"zs\": \"0\", \"fl\": 0.0}"), "0sozf")
+}
+
+fn test_inverted_values() -> bool {
+    return same(&rd("{{^f}}F{{/f}}{{^n}}N{{/n}}{{^m}}M{{/m}}{{^e}}E{{/e}}{{^z}}0{{/z}}{{^s}}s{{/s}}{{^l}}l{{/l}}", "{\"f\": false, \"n\": null, \"e\": [], \"z\": 0, \"s\": \"\", \"l\": [0]}"), "FNME")
+}
+
+fn test_js_truthiness() -> bool {
+    let p = onyx::partials_new()
+    var o = onyx::render_options()
+    o.js_truthiness = true
+    let got = run_full("{{#z}}0{{/z}}{{#s}}s{{/s}}{{#o}}o{{/o}}{{#fl}}f{{/fl}}{{#one}}1{{/one}}{{^z}}!z{{/z}}{{^s}}!s{{/s}}{{#neg}}-{{/neg}}", "{\"z\": 0, \"s\": \"\", \"o\": {}, \"fl\": 0.0, \"one\": 1, \"neg\": -0.5}", &onyx::options(), &o, &p)
+    return same(&got, "o1!z!s-")
+}
+
+fn test_list_of_objects() -> bool {
+    return same(&rd("{{#people}}{{name}} is {{age}}; {{/people}}", "{\"people\": [{\"name\": \"Ann\", \"age\": 31}, {\"name\": \"Bo\", \"age\": 7}]}"), "Ann is 31; Bo is 7; ")
+}
+
+fn test_list_of_scalars() -> bool {
+    return same(&rd("{{#l}}<{{.}}>{{/l}}", "{\"l\": [1, \"two\", true, null, 2.50]}"), "<1><two><true><><2.50>")
+}
+
+fn test_nested_lists() -> bool {
+    return same(&rd("{{#m}}[{{#.}}{{.}}{{/.}}]{{/m}}", "{\"m\": [[1, 2], [], [3]]}"), "[12][][3]")
+}
+
+fn test_object_section_and_outer_names() -> bool {
+    return same(&rd("{{#a}}{{x}}{{y}}{{#b}}{{x}}{{y}}{{z}}{{/b}}{{/a}}", "{\"y\": \"Y\", \"a\": {\"x\": \"ax\", \"b\": {\"z\": \"bz\", \"x\": \"bx\"}}}"), "axYbxYbz")
+}
+
+fn test_section_on_scalar_pushes_it() -> bool {
+    return same(&rd("{{#s}}[{{.}}]{{/s}}{{#n}}[{{.}}]{{/n}}", "{\"s\": \"str\", \"n\": 5}"), "[str][5]")
+}
+
+fn test_dotted_section() -> bool {
+    return same(&rd("{{#a.b}}yes {{c}}{{/a.b}}{{^a.x}} no{{/a.x}}", "{\"a\": {\"b\": {\"c\": 1}}}"), "yes 1 no")
+}
+
+fn test_same_name_nested() -> bool {
+    return same(&rd("{{#a}}{{#a}}{{v}}{{/a}}{{/a}}", "{\"a\": {\"a\": {\"v\": \"in\"}, \"v\": \"out\"}}"), "in")
+}
+
+fn test_deep_nesting_does_not_recurse() -> bool {
+    var src: bytes = seq_new()
+    for i in 0..20000 {
+        std::append_str(&mut src, "{{#a}}")
+    }
+    std::append_str(&mut src, "{{v}}")
+    for i in 0..20000 {
+        std::append_str(&mut src, "{{/a}}")
+    }
+    let doc = doc_of("{\"a\": true, \"v\": \"x\"}")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            var out: bytes = seq_new()
+            match onyx::render(&t, &doc, 0, &p, &mut out) {
+                Ok(done) => { return same(&out, "x") }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_close_with_spaces() -> bool {
+    return same(&rd("{{# a }}x{{/a}}{{#b}}y{{/  b  }}", "{\"a\": 1, \"b\": 1}"), "xy")
+}
+
+// ---------------------------------------------------------------------------
+// Compile errors
+// ---------------------------------------------------------------------------
+
+fn test_error_unclosed_tag() -> bool {
+    return same(&rd("abc\n  {{name", "{}"), "compile: line 2, column 3: tag is never closed")
+}
+
+fn test_error_unclosed_triple() -> bool {
+    return same(&rd("{{{a}}", "{}"), "compile: line 1, column 1: tag is never closed")
+}
+
+fn test_error_unclosed_section() -> bool {
+    return same(&rd("x\n{{#a}}\n{{#b}}{{/b}}\n", "{}"), "compile: line 2, column 1: section is never closed")
+}
+
+fn test_error_mismatched_close() -> bool {
+    return same(&rd("{{#a}}\n  {{/b}}", "{}"), "compile: line 2, column 3: closing tag does not match the open section")
+}
+
+fn test_error_unopened_section() -> bool {
+    return same(&rd("x {{/a}}", "{}"), "compile: line 1, column 3: closing tag without an open section")
+}
+
+fn test_error_bad_delimiters() -> bool {
+    let o = onyx::options()
+    return compile_kind("{{=<%=}}", &o) == 5 && compile_kind("{{= a b c =}}", &o) == 5 && compile_kind("{{=<% %>}}", &o) == 5 && compile_kind("{{=a= b=}}", &o) == 5 && compile_kind("{{==}}", &o) == 5 && compile_kind("{{=", &o) == 1
+}
+
+fn test_error_empty_name() -> bool {
+    let o = onyx::options()
+    return compile_kind("{{}}", &o) == 6 && compile_kind("{{  }}", &o) == 6 && compile_kind("{{#}}{{/}}", &o) == 6 && compile_kind("{{>}}", &o) == 6 && compile_kind("{{{}}}", &o) == 6 && compile_kind("{{#a}}{{/ }}", &o) == 6
+}
+
+fn test_error_column_counts_characters() -> bool {
+    return same(&rd("héllo wörld {{/x}}", "{}"), "compile: line 1, column 13: closing tag without an open section")
+}
+
+fn test_error_offset_and_fields() -> bool {
+    let src = std::bytes_from_str("ab\ncd{{#x}}")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => { return false }
+        Err(e) => { return e.offset == 5 && e.line == 2 && e.column == 3 && ek(e.kind) == 2 }
+    }
+}
+
+fn test_error_crlf_lines() -> bool {
+    return same(&rd("a\r\nb\r\n{{/x}}", "{}"), "compile: line 3, column 1: closing tag without an open section")
+}
+
+// ---------------------------------------------------------------------------
+// Delimiters, comments and standalone lines
+// ---------------------------------------------------------------------------
+
+fn test_set_delimiters() -> bool {
+    return same(&rd("{{=<% %>=}}<% a %> {{a}} <%{b}%> <%& b%><%={{ }}=%> {{a}}", "{\"a\": 1, \"b\": \"<\"}"), "1 {{a}} < < 1")
+}
+
+fn test_long_delimiters() -> bool {
+    return same(&rd("{{=[[[ ]]]=}}[[[#s]]][[[v]]][[[/s]]] [[[{v}]]]", "{\"s\": [1, 2], \"v\": \"&\"}"), "&amp;&amp; &")
+}
+
+fn test_partial_starts_with_default_delimiters() -> bool {
+    var p = onyx::partials_new()
+    let ok = add(&mut p, "p", "{{a}}<%a%>", &onyx::options())
+    let got = run_full("{{=<% %>=}}<%> p%>|<%a%>", "{\"a\": 1}", &onyx::options(), &onyx::render_options(), &p)
+    return ok && same(&got, "1<%a%>|1")
+}
+
+fn test_comment_with_braces() -> bool {
+    return same(&rd("a{{! has } and { and {{ inside }}b", "{}"), "ab")
+}
+
+fn test_standalone_crlf() -> bool {
+    return same(&rd("a\r\n  {{#s}}  \r\nb\r\n{{/s}}\r\nc", "{\"s\": true}"), "a\r\nb\r\nc")
+}
+
+fn test_lone_cr_is_not_a_line_end() -> bool {
+    return same(&rd("a\n{{#s}}\rb\n{{/s}}\n", "{\"s\": true}"), "a\n\rb\n")
+}
+
+fn test_two_tags_on_a_line_are_not_standalone() -> bool {
+    return same(&rd("a\n{{#s}}{{/s}}\nb\n  {{! c }} {{! d }}\nz", "{\"s\": true}"), "a\n\nb\n   \nz")
+}
+
+fn test_standalone_at_end_without_newline() -> bool {
+    return same(&rd("a\n  {{#s}}x{{/s}}\n  {{^s}}  ", "{\"s\": true}") , "compile: line 3, column 3: section is never closed") && same(&rd("a\n  {{! c }}  ", "{}"), "a\n")
+}
+
+fn test_many_tags_on_one_line() -> bool {
+    // A line with 100,000 tags compiles in linear time.
+    var src: bytes = seq_new()
+    for i in 0..100000 {
+        std::append_str(&mut src, " {{a}}")
+    }
+    let doc = doc_of("{\"a\": 1}")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            var out: bytes = seq_new()
+            match onyx::render(&t, &doc, 0, &p, &mut out) {
+                Ok(done) => { return len(out) == 200000 && out[0] == ' ' && out[1] == '1' }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Partials
+// ---------------------------------------------------------------------------
+
+fn test_partial_basic() -> bool {
+    var p = onyx::partials_new()
+    let ok = add(&mut p, "user", "<b>{{name}}</b>", &onyx::options())
+    let got = run_full("{{#users}}{{> user}},{{/users}}", "{\"users\": [{\"name\": \"a\"}, {\"name\": \"b&c\"}]}", &onyx::options(), &onyx::render_options(), &p)
+    return ok && same(&got, "<b>a</b>,<b>b&amp;c</b>,")
+}
+
+fn test_partial_name_is_trimmed() -> bool {
+    var p = onyx::partials_new()
+    let ok = add(&mut p, "p", "P", &onyx::options())
+    return ok && same(&run_full("{{>p}}{{> p }}{{>\tp\t}}", "{}", &onyx::options(), &onyx::render_options(), &p), "PPP")
+}
+
+fn test_missing_partial_is_empty() -> bool {
+    let p = onyx::partials_new()
+    return same(&run_full("a{{> nope}}b", "{}", &onyx::options(), &onyx::render_options(), &p), "ab")
+}
+
+fn test_missing_partial_is_error() -> bool {
+    let p = onyx::partials_new()
+    var o = onyx::render_options()
+    o.missing_partial_is_error = true
+    return same(&run_full("a\n {{> nope}}b", "{}", &onyx::options(), &o, &p), "render: line 2, column 2: missing partial \"nope\"")
+}
+
+fn test_missing_partial_inside_partial_names_it() -> bool {
+    var p = onyx::partials_new()
+    let ok = add(&mut p, "outer", "x\n\n  y{{>inner}}", &onyx::options())
+    var o = onyx::render_options()
+    o.missing_partial_is_error = true
+    let got = run_full("{{>outer}}", "{}", &onyx::options(), &o, &p)
+    return ok && same(&got, "render: line 3, column 4: missing partial \"inner\" in partial \"outer\"")
+}
+
+fn test_missing_partial_error_fields() -> bool {
+    let doc = doc_of("{}")
+    let src = std::bytes_from_str("{{>q}}")
+    var o = onyx::render_options()
+    o.missing_partial_is_error = true
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            var out: bytes = seq_new()
+            match onyx::render_with(&t, &doc, 0, &p, &o, &mut out) {
+                Ok(done) => { return false }
+                Err(e) => { return rk(e.kind) == 2 && e.line == 1 && e.column == 1 && std::bytes_eq_str(&e.name, "q") && len(e.template) == 0 }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_recursion_depth_limit() -> bool {
+    var p = onyx::partials_new()
+    let ok = add(&mut p, "r", "x{{>r}}", &onyx::options())
+    var o = onyx::render_options()
+    o.max_depth = 5
+    let got = run_full("{{>r}}", "{}", &onyx::options(), &o, &p)
+    // The error names the tag in partial r; the output so far is kept.
+    let doc = doc_of("{}")
+    let src = std::bytes_from_str("{{>r}}")
+    var out: bytes = seq_new()
+    var kept = false
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            match onyx::render_with(&t, &doc, 0, &p, &o, &mut out) {
+                Ok(done) => { }
+                Err(e) => { kept = rk(e.kind) == 3 && same(&out, "xxxx") }
+            }
+        }
+        Err(e) => { }
+    }
+    return ok && kept && same(&got, "render: line 1, column 2: partials nested too deep at \"r\" in partial \"r\"")
+}
+
+fn test_default_depth_limit() -> bool {
+    var p = onyx::partials_new()
+    let ok = add(&mut p, "r", "{{>r}}", &onyx::options())
+    let got = run_full("{{>r}}", "{}", &onyx::options(), &onyx::render_options(), &p)
+    return ok && same(&got, "render: line 1, column 1: partials nested too deep at \"r\" in partial \"r\"")
+}
+
+fn test_recursion_ends_with_data() -> bool {
+    var p = onyx::partials_new()
+    let ok = add(&mut p, "node", "{{name}}{{#kids}}({{>node}}){{/kids}}", &onyx::options())
+    let got = run_full("{{>node}}", "{\"name\": \"a\", \"kids\": [{\"name\": \"b\", \"kids\": [{\"name\": \"c\", \"kids\": []}]}, {\"name\": \"d\", \"kids\": false}]}", &onyx::options(), &onyx::render_options(), &p)
+    return ok && same(&got, "a(b(c))(d)")
+}
+
+fn test_partial_indentation_nested() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "p1", "\n\tE\n", &onyx::options())
+    let b = add(&mut p, "p2", "\n{{> p1}}\nE\n", &onyx::options())
+    let got = run_full("\t{{> p2}}\n", "{}", &onyx::options(), &onyx::render_options(), &p)
+    return a && b && same(&got, "\t\n\t\n\t\tE\n\tE\n")
+}
+
+fn test_partial_indentation_skips_values() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "p", "[{{v}}]\n[{{{v}}}]\n", &onyx::options())
+    let got = run_full("  {{> p}}\n", "{\"v\": \"1\\n2\"}", &onyx::options(), &onyx::render_options(), &p)
+    return a && same(&got, "  [1\n2]\n  [1\n2]\n")
+}
+
+fn test_partial_indentation_of_sections() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "p", "{{#l}}\n- {{.}}\n{{/l}}\n", &onyx::options())
+    let got = run_full("list:\n    {{> p}}\nend", "{\"l\": [1, 2]}", &onyx::options(), &onyx::render_options(), &p)
+    return a && same(&got, "list:\n    - 1\n    - 2\nend")
+}
+
+fn test_partial_not_standalone_is_not_indented() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "p", "a\nb\n", &onyx::options())
+    let got = run_full("  {{> p}} x\n", "{}", &onyx::options(), &onyx::render_options(), &p)
+    return a && same(&got, "  a\nb\n x\n")
+}
+
+fn test_partial_empty_lines_indented() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "p", "a\n\nb\r\n\r\nc", &onyx::options())
+    let got = run_full("> {{> p}}\n  {{> p}}\n", "{}", &onyx::options(), &onyx::render_options(), &p)
+    return a && same(&got, "> a\n\nb\r\n\r\nc\n  a\n  \n  b\r\n  \r\n  c")
+}
+
+fn test_partials_registry() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "x", "one", &onyx::options())
+    let b = add(&mut p, "y", "two", &onyx::options())
+    let c = add(&mut p, "x", "three", &onyx::options())
+    let got = run_full("{{>x}} {{>y}}", "{}", &onyx::options(), &onyx::render_options(), &p)
+    let name = std::bytes_from_str("x")
+    let other = std::bytes_from_str("z")
+    return a && b && c && onyx::partials_len(&p) == 2 && onyx::partials_has(&p, &name) && !onyx::partials_has(&p, &other) && same(&got, "three two")
+}
+
+fn test_partials_add_error_registers_nothing() -> bool {
+    var p = onyx::partials_new()
+    let src = std::bytes_from_str("{{#a}}")
+    match onyx::partials_add(&mut p, "bad", &src, &onyx::options()) {
+        Ok(ok) => { return false }
+        Err(e) => { return ek(e.kind) == 2 && onyx::partials_len(&p) == 0 && !onyx::partials_has(&p, &std::bytes_from_str("bad")) }
+    }
+}
+
+fn test_partials_put_and_bytes() -> bool {
+    var p = onyx::partials_new()
+    let name = std::bytes_from_str("bin\x01name")
+    let src = std::bytes_from_str("B")
+    var ok = false
+    match onyx::partials_add_bytes(&mut p, &name, &src, &onyx::options()) {
+        Ok(b) => { ok = true }
+        Err(e) => { }
+    }
+    match onyx::compile(&std::bytes_from_str("P"), &onyx::options()) {
+        Ok(t) => {
+            let i = onyx::partials_put(&mut p, &std::bytes_from_str("put"), t)
+            ok = ok && i == 1
+        }
+        Err(e) => { ok = false }
+    }
+    let got = run_full("{{>put}}", "{}", &onyx::options(), &onyx::render_options(), &p)
+    return ok && onyx::partials_has(&p, &name) && same(&got, "P")
+}
+
+fn test_partial_sees_context() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "p", "{{x}}{{y}}", &onyx::options())
+    let got = run_full("{{#o}}{{>p}}{{/o}}", "{\"y\": 2, \"o\": {\"x\": 1}}", &onyx::options(), &onyx::render_options(), &p)
+    return a && same(&got, "12")
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic names
+// ---------------------------------------------------------------------------
+
+fn test_dynamic_off_by_default() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "*name", "literal", &onyx::options())
+    let b = add(&mut p, "real", "dynamic", &onyx::options())
+    let got = run_full("{{>*name}}", "{\"name\": \"real\"}", &onyx::options(), &onyx::render_options(), &p)
+    return a && b && same(&got, "literal")
+}
+
+fn test_dynamic_names() -> bool {
+    var p = onyx::partials_new()
+    var co = onyx::options()
+    co.dynamic_names = true
+    let a = add(&mut p, "card", "[{{title}}]", &co)
+    let b = add(&mut p, "row", "<{{title}}>", &co)
+    let got = run_full("{{#items}}{{>*kind}}{{/items}}{{>* view.name }}", "{\"title\": \"T\", \"view\": {\"name\": \"row\"}, \"items\": [{\"kind\": \"card\", \"title\": \"a\"}, {\"kind\": \"row\", \"title\": \"b\"}, {\"kind\": \"none\"}, {\"kind\": 3}]}", &co, &onyx::render_options(), &p)
+    return a && b && same(&got, "[a]<b><T>")
+}
+
+fn test_dynamic_missing_is_error() -> bool {
+    let p = onyx::partials_new()
+    var co = onyx::options()
+    co.dynamic_names = true
+    var o = onyx::render_options()
+    o.missing_partial_is_error = true
+    return same(&run_full("{{>*k}}", "{\"k\": 3}", &co, &o, &p), "render: line 1, column 1: missing partial \"k\"")
+}
+
+// ---------------------------------------------------------------------------
+// Escapers
+// ---------------------------------------------------------------------------
+
+fn test_escape_off() -> bool {
+    return same(&resc("{{a}}|{{{a}}}", "{\"a\": \"<&'\\\">\"}", Escape::Off), "<&'\">|<&'\">")
+}
+
+fn test_escape_json() -> bool {
+    return same(&resc("{\"v\": \"{{a}}\"}", "{\"a\": \"q\\\"b\\\\n\\n\\t\\r\\u0001\\u001f</>é\"}", Escape::Json), "{\"v\": \"q\\\"b\\\\n\\n\\t\\r\\u0001\\u001F</>é\"}")
+}
+
+fn test_escape_url() -> bool {
+    return same(&resc("?q={{a}}&n={{n}}", "{\"a\": \"a b&c/d~e_f.g-h é\", \"n\": -1.5}", Escape::Url), "?q=a%20b%26c%2Fd~e_f.g-h%20%C3%A9&n=-1.5")
+}
+
+fn test_escape_shell() -> bool {
+    return same(&resc("echo {{a}} {{b}} {{{a}}}", "{\"a\": \"it's $HOME\", \"b\": \"\"}", Escape::Shell), "echo 'it'\\''s $HOME' '' it's $HOME")
+}
+
+fn test_escape_html_default() -> bool {
+    return same(&resc("{{a}}", "{\"a\": \"'\\\"&<>\"}", Escape::Html), "&#39;&quot;&amp;&lt;&gt;")
+}
+
+fn test_escape_function() -> bool {
+    return same(&esc("<a & 'b'>", Escape::Html), "&lt;a &amp; &#39;b&#39;&gt;") && same(&esc("<a>", Escape::Off), "<a>") && same(&esc("a\"\\\x7f\x02", Escape::Json), "a\\\"\\\\\x7f\\u0002") && same(&esc("A z~", Escape::Url), "A%20z~") && same(&esc("x'y", Escape::Shell), "'x'\\''y'")
+}
+
+fn test_escape_appends() -> bool {
+    var out = std::bytes_from_str("pre:")
+    onyx::escape(&mut out, &std::bytes_from_str("&"), Escape::Html)
+    onyx::escape(&mut out, &std::bytes_from_str(""), Escape::Shell)
+    return same(&out, "pre:&amp;''")
+}
+
+// ---------------------------------------------------------------------------
+// Strict mode
+// ---------------------------------------------------------------------------
+
+fn test_strict_missing_variable() -> bool {
+    return same(&rs("Hi\n  {{user.name}}!", "{\"user\": {}}"), "render: line 2, column 3: missing variable \"user.name\"")
+}
+
+fn test_strict_present_values_pass() -> bool {
+    return same(&rs("[{{n}}|{{f}}|{{e}}|{{o.n}}]", "{\"n\": null, \"f\": false, \"e\": \"\", \"o\": {\"n\": 0}}"), "[|false||0]")
+}
+
+fn test_strict_sections_are_not_checked() -> bool {
+    return same(&rs("{{#nope}}x{{/nope}}{{^nope}}y{{/nope}}", "{}"), "y")
+}
+
+fn test_strict_with_default_filter() -> bool {
+    return same(&rs("{{nope | default:\"d\"}} {{nope | upper | default:\"e\"}}", "{}"), "d e")
+}
+
+fn test_strict_in_partial() -> bool {
+    var p = onyx::partials_new()
+    let a = add(&mut p, "card", "<{{title}}>\n<{{body}}>", &onyx::options())
+    var o = onyx::render_options()
+    o.strict = true
+    let got = run_full("{{> card}}", "{\"title\": \"t\"}", &onyx::options(), &o, &p)
+    return a && same(&got, "render: line 2, column 2: missing variable \"body\" in partial \"card\"")
+}
+
+fn test_strict_error_fields() -> bool {
+    let doc = doc_of("{}")
+    let src = std::bytes_from_str("ab {{ x.y }}")
+    var o = onyx::render_options()
+    o.strict = true
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            var out: bytes = seq_new()
+            match onyx::render_with(&t, &doc, 0, &p, &o, &mut out) {
+                Ok(done) => { return false }
+                Err(e) => { return rk(e.kind) == 1 && e.line == 1 && e.column == 4 && std::bytes_eq_str(&e.name, "x.y") && same(&out, "ab ") }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_strict_loop_variable_outside_loop() -> bool {
+    return same(&rs("{{@index}}", "{}"), "render: line 1, column 1: missing variable \"@index\"")
+}
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+fn test_filters_off_by_default() -> bool {
+    return compile_kind("{{a | upper}}", &onyx::options()) == 7
+}
+
+fn test_filter_upper_lower() -> bool {
+    return same(&rx("{{a | upper}} {{a|lower}}", "{\"a\": \"Héllo Wörld\"}"), "HéLLO WöRLD héllo wörld")
+}
+
+fn test_filter_trim() -> bool {
+    return same(&rx("[{{a | trim}}]", "{\"a\": \" \\t x y \\n\"}"), "[x y]")
+}
+
+fn test_filter_default() -> bool {
+    return same(&rx("{{m | default:\"none\"}},{{n | default:\"nul\"}},{{e | default:\"emp\"}},{{z | default:\"zero\"}},{{f | default:\"x\"}},{{s | default:\"\\\"q\\\" \\\\ \\n\"}}", "{\"n\": null, \"e\": \"\", \"z\": 0, \"f\": false}"), "none,nul,emp,0,false,&quot;q&quot; \\ \n")
+}
+
+fn test_filter_length() -> bool {
+    return same(&rx("{{s | length}} {{a | length}} {{o | length}} {{n | length}} {{m | length}} {{b | length}}", "{\"s\": \"héllo\", \"a\": [1, 2, 3], \"o\": {\"k\": 1}, \"n\": 12.5, \"b\": true}"), "5 3 1 4 0 4")
+}
+
+fn test_filter_json() -> bool {
+    return same(&rx("{{{s | json}}} {{{n | json}}} {{{o | json}}} {{{m | json}}} {{{b | json}}} {{s | json}}", "{\"s\": \"a\\\"b\\n\", \"n\": 1.50, \"o\": {\"k\": [1, null]}, \"b\": false}"), "\"a\\\"b\\n\" 1.50 {\"k\":[1,null]} null false &quot;a\\&quot;b\\n&quot;")
+}
+
+fn test_filter_truncate() -> bool {
+    return same(&rx("{{a | truncate:3}}|{{a | truncate:0}}|{{a | truncate:100}}|{{b | truncate:2}}", "{\"a\": \"héllo\", \"b\": \"日本語\"}"), "hél||héllo|日本")
+}
+
+fn test_filter_chains() -> bool {
+    return same(&rx("{{a | trim | upper | truncate:4}}|{{m | default:\"  pad \" | trim | length}}|{{a | trim | json}}|{{a|length|json}}", "{\"a\": \"  abcdef  \"}"), "ABCD|3|&quot;abcdef&quot;|&quot;10&quot;")
+}
+
+fn test_filter_after_text_default() -> bool {
+    return same(&rx("[{{a | trim | default:\"blank\"}}] [{{b | trim | default:\"blank\"}}]", "{\"a\": \"   \", \"b\": \" x \"}"), "[blank] [x]")
+}
+
+fn test_filter_output_is_escaped() -> bool {
+    return same(&rx("{{a | upper}} {{{a | upper}}} {{&a | lower}}", "{\"a\": \"<b>\"}"), "&lt;B&gt; <B> <b>")
+}
+
+fn test_filter_errors() -> bool {
+    let o = onyx::options_all()
+    return compile_kind("{{a | nope}}", &o) == 8 && compile_kind("{{a | default}}", &o) == 8 && compile_kind("{{a | default:x}}", &o) == 8 && compile_kind("{{a | default:\"x}}", &o) == 8 && compile_kind("{{a | truncate:}}", &o) == 8 && compile_kind("{{a | truncate:x}}", &o) == 8 && compile_kind("{{a | truncate:1234567890}}", &o) == 8 && compile_kind("{{a | upper |}}", &o) == 8 && compile_kind("{{a | upper lower}}", &o) == 8 && compile_kind("{{a | default:\"\\q\"}}", &o) == 8 && compile_kind("{{a |}}", &o) == 8 && compile_kind("{{ | upper}}", &o) == 6
+}
+
+fn test_filter_error_message() -> bool {
+    return same(&rx("\n{{x | shout}}", "{}"), "compile: line 2, column 1: unknown or malformed filter")
+}
+
+fn test_filter_on_section_name_is_a_name() -> bool {
+    // Filters apply to variable tags only: in a section tag `|` is part of
+    // the name, and the white space around it is illegal.
+    let o = onyx::options_all()
+    return compile_kind("{{#a | upper}}{{/a | upper}}", &o) == 7 && same(&rx("{{#a|b}}y{{/a|b}}", "{\"a|b\": 1}"), "y")
+}
+
+// ---------------------------------------------------------------------------
+// Loop variables and object iteration
+// ---------------------------------------------------------------------------
+
+fn test_loop_index_first_last() -> bool {
+    return same(&rx("{{#l}}{{@index}}:{{.}}{{#@first}}(first){{/@first}}{{#@last}}(last){{/@last}}{{^@last}}, {{/@last}}{{/l}}", "{\"l\": [\"a\", \"b\", \"c\"]}"), "0:a(first), 1:b, 2:c(last)")
+}
+
+fn test_loop_single_element() -> bool {
+    return same(&rx("{{#l}}{{@first}} {{@last}} {{@index}}{{/l}}", "{\"l\": [9]}"), "true true 0")
+}
+
+fn test_loop_nested_innermost() -> bool {
+    return same(&rx("{{#rows}}{{#cells}}{{@index}}{{/cells}}/{{@index}};{{/rows}}", "{\"rows\": [{\"cells\": [1, 2]}, {\"cells\": [3]}]}"), "01/0;0/1;")
+}
+
+fn test_loop_variables_in_object_section() -> bool {
+    // A non-list section is not a loop: the loop variables come from the
+    // list around it.
+    return same(&rx("{{#l}}{{#o}}{{@index}}{{v}}{{/o}}{{/l}}", "{\"l\": [{\"o\": {\"v\": \"a\"}}, {\"o\": {\"v\": \"b\"}}]}"), "0a1b")
+}
+
+fn test_each_object() -> bool {
+    return same(&rx("{{#each env}}{{@key}}={{.}}{{^@last}}&{{/@last}}{{/each}}", "{\"env\": {\"HOME\": \"/root\", \"TERM\": \"xterm\", \"N\": 3}}"), "HOME=/root&TERM=xterm&N=3")
+}
+
+fn test_each_object_of_objects() -> bool {
+    return same(&rx("{{#each users}}{{@index}}.{{@key}}:{{name}} {{/each}}", "{\"users\": {\"u1\": {\"name\": \"ann\"}, \"u2\": {\"name\": \"bo\"}}}"), "0.u1:ann 1.u2:bo ")
+}
+
+fn test_each_array_and_falsey() -> bool {
+    return same(&rx("{{#each l}}{{.}}{{@key}}{{/each}}|{{#each e}}x{{/each}}|{{#each m}}y{{/each}}|{{#each o}}z{{/each}}", "{\"l\": [\"a\", \"b\"], \"e\": [], \"o\": {}}"), "a0b1|||")
+}
+
+fn test_each_key_escaped() -> bool {
+    return same(&rx("{{#each o}}{{@key}}|{{{@key}}}|{{@key | upper}}|{{{@key | json}}}{{/each}}", "{\"o\": {\"<a\\\"b>\": 1}}"), "&lt;a&quot;b&gt;|<a\"b>|&lt;A&quot;B&gt;|\"<a\\\"b>\"")
+}
+
+fn test_without_each_object_is_context() -> bool {
+    return same(&rx("{{#o}}{{a}}{{@key}}{{/o}}", "{\"o\": {\"a\": 1, \"b\": 2}}"), "1")
+}
+
+fn test_loops_off_by_default() -> bool {
+    return same(&rd("{{@index}}|{{#each}}x{{/each}}", "{\"@index\": \"lit\", \"each\": true}"), "lit|x") && compile_kind("{{#each o}}{{/each}}", &onyx::options()) == 7
+}
+
+fn test_each_close_must_say_each() -> bool {
+    return compile_kind("{{#each o}}{{/o}}", &onyx::options_all()) == 3
+}
+
+fn test_loop_variable_lengths() -> bool {
+    return same(&rx("{{#l}}{{@index | length}}{{/l}}", "{\"l\": [0,0,0,0,0,0,0,0,0,0,0]}"), "11111111112")
+}
+
+// ---------------------------------------------------------------------------
+// Introspection
+// ---------------------------------------------------------------------------
+
+fn test_variable_names() -> bool {
+    var co = onyx::options_all()
+    let src = std::bytes_from_str("{{a}}{{#s}}{{b.c}}{{{a}}}{{.}}{{/s}}{{^t}}{{&d}}{{/t}}{{>p}}{{>*dyn}}{{@index}}{{e | upper}}")
+    match onyx::compile(&src, &co) {
+        Ok(t) => { return names_are(&onyx::variable_names(&t), "a,b.c,.,d,dyn,@index,e") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_section_and_partial_names() -> bool {
+    let src = std::bytes_from_str("{{#a}}{{#b.c}}{{/b.c}}{{/a}}{{^a}}{{/a}}{{^z}}{{/z}}{{>p1}}{{>p2}}{{>p1}}{{#each o}}{{/each}}")
+    match onyx::compile(&src, &onyx::options_all()) {
+        Ok(t) => { return names_are(&onyx::section_names(&t), "a,b.c,z,o") && names_are(&onyx::partial_names(&t), "p1,p2") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_names_of_empty_template() -> bool {
+    let src = std::bytes_from_str("text only {{! note }}")
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let a = onyx::variable_names(&t)
+            let b = onyx::section_names(&t)
+            let c = onyx::partial_names(&t)
+            return len(a) == 0 && len(b) == 0 && len(c) == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+fn limited(tpl: &str, data: &str, max_output: i64, max_steps: i64, out: &mut bytes) -> i32 {
+    let doc = doc_of(data)
+    let src = std::bytes_from_str(tpl)
+    var o = onyx::render_options()
+    o.max_output = max_output
+    o.max_steps = max_steps
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            let p = onyx::partials_new()
+            match onyx::render_with(&t, &doc, 0, &p, &o, out) {
+                Ok(done) => { return 0 }
+                Err(e) => { return rk(e.kind) }
+            }
+        }
+        Err(e) => { return -1 }
+    }
+}
+
+fn test_output_limit() -> bool {
+    var out: bytes = seq_new()
+    let k = limited("abc{{a}}def", "{\"a\": \"<<\"}", 10, 1000, &mut out)
+    // "abc" fits; "&lt;&lt;" (8 bytes) would pass 10.
+    return k == 4 && same(&out, "abc")
+}
+
+fn test_output_limit_exact_fit() -> bool {
+    var out: bytes = seq_new()
+    let k = limited("abc{{a}}", "{\"a\": \"<\"}", 7, 1000, &mut out)
+    return k == 0 && same(&out, "abc&lt;")
+}
+
+fn test_output_limit_counts_only_this_call() -> bool {
+    var out = std::bytes_from_str("0123456789")
+    let k = limited("abc", "{}", 3, 1000, &mut out)
+    var out2 = std::bytes_from_str("x")
+    let k2 = limited("", "{}", 0, 1000, &mut out2)
+    var out3: bytes = seq_new()
+    let k3 = limited("a", "{}", 0, 1000, &mut out3)
+    var out4: bytes = seq_new()
+    let k4 = limited("a", "{}", -5, 1000, &mut out4)
+    return k == 0 && same(&out, "0123456789abc") && k2 == 0 && k3 == 4 && len(out3) == 0 && k4 == 4
+}
+
+fn test_output_limit_in_list() -> bool {
+    var out: bytes = seq_new()
+    let k = limited("{{#l}}{{.}},{{/l}}", "{\"l\": [1, 2, 3, 4, 5, 6, 7, 8, 9]}", 9, 1000, &mut out)
+    return k == 4 && same(&out, "1,2,3,4,5")
+}
+
+fn test_step_limit() -> bool {
+    var out: bytes = seq_new()
+    let k = limited("{{#l}}x{{/l}}", "{\"l\": [1, 2, 3, 4, 5, 6, 7, 8, 9]}", 1000, 10, &mut out)
+    var out2: bytes = seq_new()
+    let k2 = limited("{{#l}}x{{/l}}", "{\"l\": [1, 2, 3, 4, 5, 6, 7, 8, 9]}", 1000, 1000, &mut out2)
+    return k == 5 && len(out) < 9 && k2 == 0 && same(&out2, "xxxxxxxxx")
+}
+
+fn test_step_limit_message() -> bool {
+    let p = onyx::partials_new()
+    var o = onyx::render_options()
+    o.max_steps = 0
+    return same(&run_full("abc", "{}", &onyx::options(), &o, &p), "render: line 1, column 1: step limit reached")
+}
+
+fn test_exponential_partials_stop() -> bool {
+    // Each level renders the next twice: 2^100 calls without the limits.
+    var p = onyx::partials_new()
+    let a = add(&mut p, "b", "{{>b}}{{>b}}x", &onyx::options())
+    let doc = doc_of("{}")
+    let src = std::bytes_from_str("{{>b}}")
+    var o = onyx::render_options()
+    o.max_steps = 1000000
+    match onyx::compile(&src, &onyx::options()) {
+        Ok(t) => {
+            var out: bytes = seq_new()
+            match onyx::render_with(&t, &doc, 0, &p, &o, &mut out) {
+                Ok(done) => { return false }
+                Err(e) => { return a && (rk(e.kind) == 5 || rk(e.kind) == 3) }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_default_limits() -> bool {
+    let o = onyx::render_options()
+    match o.escape {
+        Html => { }
+        _ => { return false }
+    }
+    return o.max_output == 67108864 && o.max_depth == 100 && o.max_steps == 100000000 && !o.strict && !o.missing_partial_is_error && !o.js_truthiness
+}
+
+fn test_default_compile_options() -> bool {
+    let a = onyx::options()
+    let b = onyx::options_all()
+    return !a.dynamic_names && !a.filters && !a.loops && b.dynamic_names && b.filters && b.loops
+}
+
+// ---------------------------------------------------------------------------
+// Error descriptions
+// ---------------------------------------------------------------------------
+
+fn test_append_error_every_kind() -> bool {
+    let o = onyx::options_all()
+    var all: bytes = seq_new()
+    let cases = pieces_of("{{a`{{#a}}`{{#a}}{{/b}}`{{/a}}`{{=x=}}`{{}}`{{a b}}`{{a|x}}")
+    for i in 0..len(cases) {
+        match onyx::compile(&cases[i], &o) {
+            Ok(t) => { std::append_str(&mut all, "ok") }
+            Err(e) => { onyx::append_error(&mut all, e) }
+        }
+        push(all, '\n')
+    }
+    return same(&all, "line 1, column 1: tag is never closed\nline 1, column 1: section is never closed\nline 1, column 7: closing tag does not match the open section\nline 1, column 1: closing tag without an open section\nline 1, column 1: malformed set-delimiter tag\nline 1, column 1: tag has no name\nline 1, column 1: illegal content in a tag\nline 1, column 1: unknown or malformed filter\n")
+}
+
+fn test_append_render_error_output_limit() -> bool {
+    let p = onyx::partials_new()
+    var o = onyx::render_options()
+    o.max_output = 3
+    return same(&run_full("ab\n{{v}}", "{\"v\": \"xyz\"}", &onyx::options(), &o, &p), "render: line 2, column 1: output limit reached at \"v\"")
+}
+
+// ---------------------------------------------------------------------------
+// Robustness: truncation, mutation, random data
+// ---------------------------------------------------------------------------
+
+fn next(seed: &mut i64) -> i32 {
+    *seed = *seed * 6364136223846793005 + 1442695040888963407
+    let v = (*seed >> 33) & 2147483647
+    return v as i32
+}
+
+// Compiles with every option and renders with small limits; returns false
+// only if something other than an Ok or an Err came back (it cannot), so the
+// point is that nothing traps.
+fn exercise(src: &bytes, doc: &Document, partials: &Partials) -> bool {
+    var o = onyx::render_options()
+    o.max_output = 100000
+    o.max_steps = 100000
+    o.max_depth = 20
+    match onyx::compile(src, &onyx::options_all()) {
+        Ok(t) => {
+            var out: bytes = seq_new()
+            match onyx::render_with(&t, doc, 0, partials, &o, &mut out) {
+                Ok(done) => { return len(out) <= 100000 }
+                Err(e) => { return len(out) <= 100000 }
+            }
+        }
+        Err(e) => { return e.offset >= 0 && e.offset <= len(src) && e.line >= 1 && e.column >= 1 }
+    }
+}
+
+fn fuzz_doc() -> Document {
+    return doc_of("{\"a\": {\"b\": [1, \"x<\", true, null, {\"c\": 2.5}]}, \"l\": [[1], [], [\"q\"]], \"s\": \"str\", \"n\": 0, \"f\": false, \"o\": {\"k\": \"v\", \"w\": [1]}, \"p\": \"r\"}")
+}
+
+fn fuzz_partials() -> Partials {
+    var p = onyx::partials_new()
+    let o = onyx::options_all()
+    let a = add(&mut p, "r", "x{{#nope}}{{>r}}{{/nope}}", &o)
+    let c = add(&mut p, "loop", "{{>loop}}", &o)
+    let b = add(&mut p, "q", "  {{s | upper}}\n{{#l}}\n  {{>r}}\n{{/l}}\n", &o)
+    return p
+}
+
+fn full_template() -> bytes {
+    return std::bytes_from_str("Head {{s}} {{{s}}} {{&a.b}}\n  {{#l}}\n  {{#.}}[{{.}}|{{@index}}|{{@first}}]{{/.}}\n  {{/l}}\n{{^f}}not f{{/f}}{{! comment }}\n{{=<% %>=}}<%#o%><%k%><%/o%><%={{ }}=%>\n  {{> q}}\n{{>*p}} {{#each o}}{{@key}}={{. | json}} {{/each}}\r\n{{n | default:\"d\" | truncate:2 | length}}{{missing}}\n")
+}
+
+fn test_full_template_renders() -> bool {
+    let doc = fuzz_doc()
+    let p = fuzz_partials()
+    let src = full_template()
+    match onyx::compile(&src, &onyx::options_all()) {
+        Ok(t) => {
+            var out: bytes = seq_new()
+            match onyx::render(&t, &doc, 0, &p, &mut out) {
+                Ok(done) => { return same(&out, "Head str str [1,\"x<\",true,null,{\"c\":2.5}]\n  [1|0|true]\n  \n  [q|0|true]\nnot f\nv\n    STR\n    x    x    xx k=&quot;v&quot; w=[1] \r\n1\n") }
+                Err(e) => {
+                    var m: bytes = seq_new()
+                    onyx::append_render_error(&mut m, &e)
+                    return same(&m, "")
+                }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_truncations_never_trap() -> bool {
+    let doc = fuzz_doc()
+    let p = fuzz_partials()
+    let src = full_template()
+    var ok = true
+    for n in 0..len(src) + 1 {
+        let cut = std::clone_bytes(src[0:n])
+        ok = exercise(&cut, &doc, &p) && ok
+        let tail = std::clone_bytes(src[n:len(src)])
+        ok = exercise(&tail, &doc, &p) && ok
+    }
+    return ok
+}
+
+fn test_mutations_never_trap() -> bool {
+    let doc = fuzz_doc()
+    let p = fuzz_partials()
+    let base = full_template()
+    var alphabet = std::bytes_from_str("{}#^/!>&=.|@*: \n\r\t\"$<%xa")
+    push(alphabet, 195)
+    var seed: i64 = 12345
+    var ok = true
+    for round in 0..3000 {
+        var src = std::clone_bytes(&base)
+        let edits = 1 + next(&mut seed) % 6
+        for e in 0..edits {
+            let what = next(&mut seed) % 4
+            let at = next(&mut seed) % (len(src) + 1)
+            let c = alphabet[next(&mut seed) % len(alphabet)]
+            if what == 0 && at < len(src) {
+                src[at] = c
+            } else if what == 1 && at < len(src) {
+                // Delete one byte.
+                var cut = std::clone_bytes(src[0:at])
+                std::append_byte_slice(&mut cut, src[at + 1:len(src)])
+                src = cut
+            } else if what == 2 {
+                var ins = std::clone_bytes(src[0:at])
+                push(ins, c)
+                std::append_byte_slice(&mut ins, src[at:len(src)])
+                src = ins
+            } else {
+                // Duplicate a span.
+                let end = at + next(&mut seed) % 20
+                if end <= len(src) {
+                    var dup = std::clone_bytes(src[0:end])
+                    std::append_byte_slice(&mut dup, src[at:len(src)])
+                    src = dup
+                }
+            }
+        }
+        ok = exercise(&src, &doc, &p) && ok
+    }
+    return ok
+}
+
+fn test_random_tag_soup_never_traps() -> bool {
+    let doc = fuzz_doc()
+    let p = fuzz_partials()
+    let pieces = pieces_of("{{`}}`{{{`}}}`{{#`{{/`{{^`{{>`{{!`{{&`{{=`=}}`a`l`.`@index`each ` | upper` | default:\"`\"`\n`\r\n`  `<% %>`*p`|`o`f")
+    var seed: i64 = 99
+    var ok = true
+    for round in 0..3000 {
+        var src: bytes = seq_new()
+        let n = next(&mut seed) % 30
+        for k in 0..n {
+            let r = &pieces[next(&mut seed) % len(pieces)]
+            std::append_bytes(&mut src, r)
+        }
+        ok = exercise(&src, &doc, &p) && ok
+    }
+    return ok
+}
+
+fn test_large_list_render() -> bool {
+    var json = std::bytes_from_str("{\"rows\": [")
+    for i in 0..50000 {
+        if i > 0 {
+            push(json, ',')
+        }
+        std::append_str(&mut json, "{\"id\": ")
+        std::append_i64_decimal(&mut json, i as i64)
+        std::append_str(&mut json, ", \"name\": \"n<\"}")
+    }
+    std::append_str(&mut json, "]}")
+    match jasper::parse(&json) {
+        Ok(doc) => {
+            let src = std::bytes_from_str("{{#rows}}<tr><td>{{id}}</td><td>{{name}}</td></tr>\n{{/rows}}")
+            match onyx::compile(&src, &onyx::options()) {
+                Ok(t) => {
+                    let p = onyx::partials_new()
+                    var out: bytes = seq_new()
+                    match onyx::render(&t, &doc, 0, &p, &mut out) {
+                        Ok(done) => { return std::bytes_starts_with_str(&out, "<tr><td>0</td><td>n&lt;</td></tr>\n<tr><td>1</td>") && out[len(out) - 1] == '\n' }
+                        Err(e) => { return false }
+                    }
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_long_indented_partial() -> bool {
+    var body: bytes = seq_new()
+    for i in 0..20000 {
+        std::append_str(&mut body, "line\n")
+    }
+    var p = onyx::partials_new()
+    match onyx::partials_add(&mut p, "p", &body, &onyx::options()) {
+        Ok(b) => { }
+        Err(e) => { return false }
+    }
+    let got = run_full("  {{>p}}\n", "{}", &onyx::options(), &onyx::render_options(), &p)
+    return len(got) == 20000 * 7 && std::bytes_starts_with_str(&got, "  line\n  line\n")
+}
+
+// ---------------------------------------------------------------------------
+// The Mustache specification
+//
+// One test per case of the spec modules comments, delimiters, interpolation,
+// inverted, partials, sections and ~dynamic-names. No copy of the official
+// spec files (https://github.com/mustache/spec) was available when these
+// were written, so the cases were written out from memory of spec v1.3/1.4
+// in the official JSON layout; the names are the official ones. The modules
+// ~lambdas (needs closures) and ~inheritance (not implemented) are left out.
+// ---------------------------------------------------------------------------
+
+fn spec_case(case_json: &str, dynamic: bool) -> bool {
+    let text = std::bytes_from_str(case_json)
+    match jasper::parse(&text) {
+        Ok(doc) => {
+            var co = onyx::options()
+            co.dynamic_names = dynamic
+            var partials = onyx::partials_new()
+            let ps = jasper::get(&doc, 0, "partials")
+            for k in 0..jasper::object_len(&doc, ps) {
+                var key: bytes = seq_new()
+                let k1 = jasper::object_key_at(&doc, ps, k, &mut key)
+                var psrc: bytes = seq_new()
+                let k2 = jasper::string_copy(&doc, jasper::object_value_at(&doc, ps, k), &mut psrc)
+                match onyx::partials_add_bytes(&mut partials, &key, &psrc, &co) {
+                    Ok(b) => { }
+                    Err(e) => { return false }
+                }
+            }
+            var src: bytes = seq_new()
+            let s1 = jasper::string_copy(&doc, jasper::get(&doc, 0, "template"), &mut src)
+            var expected: bytes = seq_new()
+            let s2 = jasper::string_copy(&doc, jasper::get(&doc, 0, "expected"), &mut expected)
+            match onyx::compile(&src, &co) {
+                Ok(t) => {
+                    var out: bytes = seq_new()
+                    match onyx::render(&t, &doc, jasper::get(&doc, 0, "data"), &partials, &mut out) {
+                        Ok(done) => {
+                            if std::bytes_eq(&out, &expected) {
+                                return true
+                            }
+                            var msg = std::bytes_from_str("  got:  [")
+                            std::append_bytes(&mut msg, &out)
+                            std::append_str(&mut msg, "]\n  want: [")
+                            std::append_bytes(&mut msg, &expected)
+                            std::append_str(&mut msg, "]\n")
+                            let w = fs::write_all(2, &msg)
+                            return false
+                        }
+                        Err(e) => { return false }
+                    }
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Specification module comments: 12 cases
+// ---------------------------------------------------------------------------
+
+fn test_spec_comments_inline() -> bool {
+    return spec_case("{\"name\":\"Inline\",\"data\":{},\"template\":\"12345{{! Comment Block! }}67890\",\"partials\":{},\"expected\":\"1234567890\"}", false)
+}
+
+fn test_spec_comments_multiline() -> bool {
+    return spec_case("{\"name\":\"Multiline\",\"data\":{},\"template\":\"12345{{!\\n  This is a\\n  multi-line comment...\\n}}67890\\n\",\"partials\":{},\"expected\":\"1234567890\\n\"}", false)
+}
+
+fn test_spec_comments_standalone() -> bool {
+    return spec_case("{\"name\":\"Standalone\",\"data\":{},\"template\":\"Begin.\\n{{! Comment Block! }}\\nEnd.\\n\",\"partials\":{},\"expected\":\"Begin.\\nEnd.\\n\"}", false)
+}
+
+fn test_spec_comments_indented_standalone() -> bool {
+    return spec_case("{\"name\":\"Indented Standalone\",\"data\":{},\"template\":\"Begin.\\n  {{! Indented Comment Block! }}\\nEnd.\\n\",\"partials\":{},\"expected\":\"Begin.\\nEnd.\\n\"}", false)
+}
+
+fn test_spec_comments_standalone_line_endings() -> bool {
+    return spec_case("{\"name\":\"Standalone Line Endings\",\"data\":{},\"template\":\"|\\r\\n{{! Standalone Comment }}\\r\\n|\",\"partials\":{},\"expected\":\"|\\r\\n|\"}", false)
+}
+
+fn test_spec_comments_standalone_without_previous_line() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Previous Line\",\"data\":{},\"template\":\"  {{! I'm Still Standalone }}\\n!\",\"partials\":{},\"expected\":\"!\"}", false)
+}
+
+fn test_spec_comments_standalone_without_newline() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Newline\",\"data\":{},\"template\":\"!\\n  {{! I'm Still Standalone }}\",\"partials\":{},\"expected\":\"!\\n\"}", false)
+}
+
+fn test_spec_comments_multiline_standalone() -> bool {
+    return spec_case("{\"name\":\"Multiline Standalone\",\"data\":{},\"template\":\"Begin.\\n{{!\\nSomething's going on here...\\n}}\\nEnd.\\n\",\"partials\":{},\"expected\":\"Begin.\\nEnd.\\n\"}", false)
+}
+
+fn test_spec_comments_indented_multiline_standalone() -> bool {
+    return spec_case("{\"name\":\"Indented Multiline Standalone\",\"data\":{},\"template\":\"Begin.\\n  {{!\\n    Something's going on here...\\n  }}\\nEnd.\\n\",\"partials\":{},\"expected\":\"Begin.\\nEnd.\\n\"}", false)
+}
+
+fn test_spec_comments_indented_inline() -> bool {
+    return spec_case("{\"name\":\"Indented Inline\",\"data\":{},\"template\":\"  12 {{! 34 }}\\n\",\"partials\":{},\"expected\":\"  12 \\n\"}", false)
+}
+
+fn test_spec_comments_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Surrounding Whitespace\",\"data\":{},\"template\":\"12345 {{! Comment Block! }} 67890\",\"partials\":{},\"expected\":\"12345  67890\"}", false)
+}
+
+fn test_spec_comments_variable_name_collision() -> bool {
+    return spec_case("{\"name\":\"Variable Name Collision\",\"data\":{\"! comment\":1,\"! comment \":2,\"!comment\":3,\"comment\":4},\"template\":\"comments never show: >{{! comment }}<\",\"partials\":{},\"expected\":\"comments never show: ><\"}", false)
+}
+
+// ---------------------------------------------------------------------------
+// Specification module delimiters: 14 cases
+// ---------------------------------------------------------------------------
+
+fn test_spec_delimiters_pair_behavior() -> bool {
+    return spec_case("{\"name\":\"Pair Behavior\",\"data\":{\"text\":\"Hey!\"},\"template\":\"{{=<% %>=}}(<%text%>)\",\"partials\":{},\"expected\":\"(Hey!)\"}", false)
+}
+
+fn test_spec_delimiters_special_characters() -> bool {
+    return spec_case("{\"name\":\"Special Characters\",\"data\":{\"text\":\"It worked!\"},\"template\":\"({{=[ ]=}}[text])\",\"partials\":{},\"expected\":\"(It worked!)\"}", false)
+}
+
+fn test_spec_delimiters_sections() -> bool {
+    return spec_case("{\"name\":\"Sections\",\"data\":{\"section\":true,\"data\":\"I got interpolated.\"},\"template\":\"[\\n{{#section}}\\n  {{data}}\\n  |data|\\n{{/section}}\\n\\n{{= | | =}}\\n|#section|\\n  {{data}}\\n  |data|\\n|/section|\\n]\\n\",\"partials\":{},\"expected\":\"[\\n  I got interpolated.\\n  |data|\\n\\n  {{data}}\\n  I got interpolated.\\n]\\n\"}", false)
+}
+
+fn test_spec_delimiters_inverted_sections() -> bool {
+    return spec_case("{\"name\":\"Inverted Sections\",\"data\":{\"section\":false,\"data\":\"I got interpolated.\"},\"template\":\"[\\n{{^section}}\\n  {{data}}\\n  |data|\\n{{/section}}\\n\\n{{= | | =}}\\n|^section|\\n  {{data}}\\n  |data|\\n|/section|\\n]\\n\",\"partials\":{},\"expected\":\"[\\n  I got interpolated.\\n  |data|\\n\\n  {{data}}\\n  I got interpolated.\\n]\\n\"}", false)
+}
+
+fn test_spec_delimiters_partial_inheritence() -> bool {
+    return spec_case("{\"name\":\"Partial Inheritence\",\"data\":{\"value\":\"yes\"},\"template\":\"[ {{>include}} ]\\n{{= | | =}}\\n[ |>include| ]\\n\",\"partials\":{\"include\":\".{{value}}.\"},\"expected\":\"[ .yes. ]\\n[ .yes. ]\\n\"}", false)
+}
+
+fn test_spec_delimiters_post_partial_behavior() -> bool {
+    return spec_case("{\"name\":\"Post-Partial Behavior\",\"data\":{\"value\":\"yes\"},\"template\":\"[ {{>include}} ]\\n[ .{{value}}.  .|value|. ]\\n\",\"partials\":{\"include\":\".{{value}}. {{= | | =}} .|value|.\"},\"expected\":\"[ .yes.  .yes. ]\\n[ .yes.  .|value|. ]\\n\"}", false)
+}
+
+fn test_spec_delimiters_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Surrounding Whitespace\",\"data\":{},\"template\":\"| {{=@ @=}} |\",\"partials\":{},\"expected\":\"|  |\"}", false)
+}
+
+fn test_spec_delimiters_outlying_whitespace_inline() -> bool {
+    return spec_case("{\"name\":\"Outlying Whitespace (Inline)\",\"data\":{},\"template\":\" | {{=@ @=}}\\n\",\"partials\":{},\"expected\":\" | \\n\"}", false)
+}
+
+fn test_spec_delimiters_standalone_tag() -> bool {
+    return spec_case("{\"name\":\"Standalone Tag\",\"data\":{},\"template\":\"Begin.\\n{{=@ @=}}\\nEnd.\\n\",\"partials\":{},\"expected\":\"Begin.\\nEnd.\\n\"}", false)
+}
+
+fn test_spec_delimiters_indented_standalone_tag() -> bool {
+    return spec_case("{\"name\":\"Indented Standalone Tag\",\"data\":{},\"template\":\"Begin.\\n  {{=@ @=}}\\nEnd.\\n\",\"partials\":{},\"expected\":\"Begin.\\nEnd.\\n\"}", false)
+}
+
+fn test_spec_delimiters_standalone_line_endings() -> bool {
+    return spec_case("{\"name\":\"Standalone Line Endings\",\"data\":{},\"template\":\"|\\r\\n{{= @ @ =}}\\r\\n|\",\"partials\":{},\"expected\":\"|\\r\\n|\"}", false)
+}
+
+fn test_spec_delimiters_standalone_without_previous_line() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Previous Line\",\"data\":{},\"template\":\"  {{=@ @=}}\\n=\",\"partials\":{},\"expected\":\"=\"}", false)
+}
+
+fn test_spec_delimiters_standalone_without_newline() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Newline\",\"data\":{},\"template\":\"=\\n  {{=@ @=}}\",\"partials\":{},\"expected\":\"=\\n\"}", false)
+}
+
+fn test_spec_delimiters_pair_with_padding() -> bool {
+    return spec_case("{\"name\":\"Pair with Padding\",\"data\":{},\"template\":\"|{{= @   @ =}}|\",\"partials\":{},\"expected\":\"||\"}", false)
+}
+
+// ---------------------------------------------------------------------------
+// Specification module interpolation: 40 cases
+// ---------------------------------------------------------------------------
+
+fn test_spec_interpolation_no_interpolation() -> bool {
+    return spec_case("{\"name\":\"No Interpolation\",\"data\":{},\"template\":\"Hello from {Mustache}!\\n\",\"partials\":{},\"expected\":\"Hello from {Mustache}!\\n\"}", false)
+}
+
+fn test_spec_interpolation_basic_interpolation() -> bool {
+    return spec_case("{\"name\":\"Basic Interpolation\",\"data\":{\"subject\":\"world\"},\"template\":\"Hello, {{subject}}!\\n\",\"partials\":{},\"expected\":\"Hello, world!\\n\"}", false)
+}
+
+fn test_spec_interpolation_no_re_interpolation() -> bool {
+    return spec_case("{\"name\":\"No Re-interpolation\",\"data\":{\"template\":\"{{planet}}\",\"planet\":\"Earth\"},\"template\":\"{{template}}: {{planet}}\",\"partials\":{},\"expected\":\"{{planet}}: Earth\"}", false)
+}
+
+fn test_spec_interpolation_html_escaping() -> bool {
+    return spec_case("{\"name\":\"HTML Escaping\",\"data\":{\"forbidden\":\"& \\\" < >\"},\"template\":\"These characters should be HTML escaped: {{forbidden}}\\n\",\"partials\":{},\"expected\":\"These characters should be HTML escaped: &amp; &quot; &lt; &gt;\\n\"}", false)
+}
+
+fn test_spec_interpolation_triple_mustache() -> bool {
+    return spec_case("{\"name\":\"Triple Mustache\",\"data\":{\"forbidden\":\"& \\\" < >\"},\"template\":\"These characters should not be HTML escaped: {{{forbidden}}}\\n\",\"partials\":{},\"expected\":\"These characters should not be HTML escaped: & \\\" < >\\n\"}", false)
+}
+
+fn test_spec_interpolation_ampersand() -> bool {
+    return spec_case("{\"name\":\"Ampersand\",\"data\":{\"forbidden\":\"& \\\" < >\"},\"template\":\"These characters should not be HTML escaped: {{&forbidden}}\\n\",\"partials\":{},\"expected\":\"These characters should not be HTML escaped: & \\\" < >\\n\"}", false)
+}
+
+fn test_spec_interpolation_basic_integer_interpolation() -> bool {
+    return spec_case("{\"name\":\"Basic Integer Interpolation\",\"data\":{\"mph\":85},\"template\":\"\\\"{{mph}} miles an hour!\\\"\",\"partials\":{},\"expected\":\"\\\"85 miles an hour!\\\"\"}", false)
+}
+
+fn test_spec_interpolation_triple_mustache_integer_interpolation() -> bool {
+    return spec_case("{\"name\":\"Triple Mustache Integer Interpolation\",\"data\":{\"mph\":85},\"template\":\"\\\"{{{mph}}} miles an hour!\\\"\",\"partials\":{},\"expected\":\"\\\"85 miles an hour!\\\"\"}", false)
+}
+
+fn test_spec_interpolation_ampersand_integer_interpolation() -> bool {
+    return spec_case("{\"name\":\"Ampersand Integer Interpolation\",\"data\":{\"mph\":85},\"template\":\"\\\"{{&mph}} miles an hour!\\\"\",\"partials\":{},\"expected\":\"\\\"85 miles an hour!\\\"\"}", false)
+}
+
+fn test_spec_interpolation_basic_decimal_interpolation() -> bool {
+    return spec_case("{\"name\":\"Basic Decimal Interpolation\",\"data\":{\"power\":1.21},\"template\":\"\\\"{{power}} jiggawatts!\\\"\",\"partials\":{},\"expected\":\"\\\"1.21 jiggawatts!\\\"\"}", false)
+}
+
+fn test_spec_interpolation_triple_mustache_decimal_interpolation() -> bool {
+    return spec_case("{\"name\":\"Triple Mustache Decimal Interpolation\",\"data\":{\"power\":1.21},\"template\":\"\\\"{{{power}}} jiggawatts!\\\"\",\"partials\":{},\"expected\":\"\\\"1.21 jiggawatts!\\\"\"}", false)
+}
+
+fn test_spec_interpolation_ampersand_decimal_interpolation() -> bool {
+    return spec_case("{\"name\":\"Ampersand Decimal Interpolation\",\"data\":{\"power\":1.21},\"template\":\"\\\"{{&power}} jiggawatts!\\\"\",\"partials\":{},\"expected\":\"\\\"1.21 jiggawatts!\\\"\"}", false)
+}
+
+fn test_spec_interpolation_basic_null_interpolation() -> bool {
+    return spec_case("{\"name\":\"Basic Null Interpolation\",\"data\":{\"cannot\":null},\"template\":\"I ({{cannot}}) be seen!\",\"partials\":{},\"expected\":\"I () be seen!\"}", false)
+}
+
+fn test_spec_interpolation_triple_mustache_null_interpolation() -> bool {
+    return spec_case("{\"name\":\"Triple Mustache Null Interpolation\",\"data\":{\"cannot\":null},\"template\":\"I ({{{cannot}}}) be seen!\",\"partials\":{},\"expected\":\"I () be seen!\"}", false)
+}
+
+fn test_spec_interpolation_ampersand_null_interpolation() -> bool {
+    return spec_case("{\"name\":\"Ampersand Null Interpolation\",\"data\":{\"cannot\":null},\"template\":\"I ({{&cannot}}) be seen!\",\"partials\":{},\"expected\":\"I () be seen!\"}", false)
+}
+
+fn test_spec_interpolation_basic_context_miss_interpolation() -> bool {
+    return spec_case("{\"name\":\"Basic Context Miss Interpolation\",\"data\":{},\"template\":\"I ({{cannot}}) be seen!\",\"partials\":{},\"expected\":\"I () be seen!\"}", false)
+}
+
+fn test_spec_interpolation_triple_mustache_context_miss_interpolation() -> bool {
+    return spec_case("{\"name\":\"Triple Mustache Context Miss Interpolation\",\"data\":{},\"template\":\"I ({{{cannot}}}) be seen!\",\"partials\":{},\"expected\":\"I () be seen!\"}", false)
+}
+
+fn test_spec_interpolation_ampersand_context_miss_interpolation() -> bool {
+    return spec_case("{\"name\":\"Ampersand Context Miss Interpolation\",\"data\":{},\"template\":\"I ({{&cannot}}) be seen!\",\"partials\":{},\"expected\":\"I () be seen!\"}", false)
+}
+
+fn test_spec_interpolation_dotted_names_basic_interpolation() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Basic Interpolation\",\"data\":{\"person\":{\"name\":\"Joe\"}},\"template\":\"\\\"{{person.name}}\\\" == \\\"{{#person}}{{name}}{{/person}}\\\"\",\"partials\":{},\"expected\":\"\\\"Joe\\\" == \\\"Joe\\\"\"}", false)
+}
+
+fn test_spec_interpolation_dotted_names_triple_mustache_interpolation() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Triple Mustache Interpolation\",\"data\":{\"person\":{\"name\":\"Joe\"}},\"template\":\"\\\"{{{person.name}}}\\\" == \\\"{{#person}}{{{name}}}{{/person}}\\\"\",\"partials\":{},\"expected\":\"\\\"Joe\\\" == \\\"Joe\\\"\"}", false)
+}
+
+fn test_spec_interpolation_dotted_names_ampersand_interpolation() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Ampersand Interpolation\",\"data\":{\"person\":{\"name\":\"Joe\"}},\"template\":\"\\\"{{&person.name}}\\\" == \\\"{{#person}}{{&name}}{{/person}}\\\"\",\"partials\":{},\"expected\":\"\\\"Joe\\\" == \\\"Joe\\\"\"}", false)
+}
+
+fn test_spec_interpolation_dotted_names_arbitrary_depth() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Arbitrary Depth\",\"data\":{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"name\":\"Phil\"}}}}}},\"template\":\"\\\"{{a.b.c.d.e.name}}\\\" == \\\"Phil\\\"\",\"partials\":{},\"expected\":\"\\\"Phil\\\" == \\\"Phil\\\"\"}", false)
+}
+
+fn test_spec_interpolation_dotted_names_broken_chains() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Broken Chains\",\"data\":{\"a\":{}},\"template\":\"\\\"{{a.b.c}}\\\" == \\\"\\\"\",\"partials\":{},\"expected\":\"\\\"\\\" == \\\"\\\"\"}", false)
+}
+
+fn test_spec_interpolation_dotted_names_broken_chain_resolution() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Broken Chain Resolution\",\"data\":{\"a\":{\"b\":{}},\"c\":{\"name\":\"Jim\"}},\"template\":\"\\\"{{a.b.c.name}}\\\" == \\\"\\\"\",\"partials\":{},\"expected\":\"\\\"\\\" == \\\"\\\"\"}", false)
+}
+
+fn test_spec_interpolation_dotted_names_initial_resolution() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Initial Resolution\",\"data\":{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"name\":\"Phil\"}}}}},\"b\":{\"c\":{\"d\":{\"e\":{\"name\":\"Wrong\"}}}}},\"template\":\"\\\"{{#a}}{{b.c.d.e.name}}{{/a}}\\\" == \\\"Phil\\\"\",\"partials\":{},\"expected\":\"\\\"Phil\\\" == \\\"Phil\\\"\"}", false)
+}
+
+fn test_spec_interpolation_dotted_names_context_precedence() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Context Precedence\",\"data\":{\"a\":{\"b\":{}},\"b\":{\"c\":\"ERROR\"}},\"template\":\"{{#a}}{{b.c}}{{/a}}\",\"partials\":{},\"expected\":\"\"}", false)
+}
+
+fn test_spec_interpolation_implicit_iterators_basic_interpolation() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterators - Basic Interpolation\",\"data\":\"world\",\"template\":\"Hello, {{.}}!\\n\",\"partials\":{},\"expected\":\"Hello, world!\\n\"}", false)
+}
+
+fn test_spec_interpolation_implicit_iterators_html_escaping() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterators - HTML Escaping\",\"data\":\"& \\\" < >\",\"template\":\"These characters should be HTML escaped: {{.}}\\n\",\"partials\":{},\"expected\":\"These characters should be HTML escaped: &amp; &quot; &lt; &gt;\\n\"}", false)
+}
+
+fn test_spec_interpolation_implicit_iterators_triple_mustache() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterators - Triple Mustache\",\"data\":\"& \\\" < >\",\"template\":\"These characters should not be HTML escaped: {{{.}}}\\n\",\"partials\":{},\"expected\":\"These characters should not be HTML escaped: & \\\" < >\\n\"}", false)
+}
+
+fn test_spec_interpolation_implicit_iterators_ampersand() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterators - Ampersand\",\"data\":\"& \\\" < >\",\"template\":\"These characters should not be HTML escaped: {{&.}}\\n\",\"partials\":{},\"expected\":\"These characters should not be HTML escaped: & \\\" < >\\n\"}", false)
+}
+
+fn test_spec_interpolation_implicit_iterators_basic_integer_interpolation() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterators - Basic Integer Interpolation\",\"data\":85,\"template\":\"\\\"{{.}} miles an hour!\\\"\",\"partials\":{},\"expected\":\"\\\"85 miles an hour!\\\"\"}", false)
+}
+
+fn test_spec_interpolation_interpolation_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Interpolation - Surrounding Whitespace\",\"data\":{\"string\":\"---\"},\"template\":\"| {{string}} |\",\"partials\":{},\"expected\":\"| --- |\"}", false)
+}
+
+fn test_spec_interpolation_triple_mustache_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Triple Mustache - Surrounding Whitespace\",\"data\":{\"string\":\"---\"},\"template\":\"| {{{string}}} |\",\"partials\":{},\"expected\":\"| --- |\"}", false)
+}
+
+fn test_spec_interpolation_ampersand_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Ampersand - Surrounding Whitespace\",\"data\":{\"string\":\"---\"},\"template\":\"| {{&string}} |\",\"partials\":{},\"expected\":\"| --- |\"}", false)
+}
+
+fn test_spec_interpolation_interpolation_standalone() -> bool {
+    return spec_case("{\"name\":\"Interpolation - Standalone\",\"data\":{\"string\":\"---\"},\"template\":\"  {{string}}\\n\",\"partials\":{},\"expected\":\"  ---\\n\"}", false)
+}
+
+fn test_spec_interpolation_triple_mustache_standalone() -> bool {
+    return spec_case("{\"name\":\"Triple Mustache - Standalone\",\"data\":{\"string\":\"---\"},\"template\":\"  {{{string}}}\\n\",\"partials\":{},\"expected\":\"  ---\\n\"}", false)
+}
+
+fn test_spec_interpolation_ampersand_standalone() -> bool {
+    return spec_case("{\"name\":\"Ampersand - Standalone\",\"data\":{\"string\":\"---\"},\"template\":\"  {{&string}}\\n\",\"partials\":{},\"expected\":\"  ---\\n\"}", false)
+}
+
+fn test_spec_interpolation_interpolation_with_padding() -> bool {
+    return spec_case("{\"name\":\"Interpolation With Padding\",\"data\":{\"string\":\"---\"},\"template\":\"|{{ string }}|\",\"partials\":{},\"expected\":\"|---|\"}", false)
+}
+
+fn test_spec_interpolation_triple_mustache_with_padding() -> bool {
+    return spec_case("{\"name\":\"Triple Mustache With Padding\",\"data\":{\"string\":\"---\"},\"template\":\"|{{{ string }}}|\",\"partials\":{},\"expected\":\"|---|\"}", false)
+}
+
+fn test_spec_interpolation_ampersand_with_padding() -> bool {
+    return spec_case("{\"name\":\"Ampersand With Padding\",\"data\":{\"string\":\"---\"},\"template\":\"|{{& string }}|\",\"partials\":{},\"expected\":\"|---|\"}", false)
+}
+
+// ---------------------------------------------------------------------------
+// Specification module inverted: 22 cases
+// ---------------------------------------------------------------------------
+
+fn test_spec_inverted_falsey() -> bool {
+    return spec_case("{\"name\":\"Falsey\",\"data\":{\"boolean\":false},\"template\":\"\\\"{{^boolean}}This should be rendered.{{/boolean}}\\\"\",\"partials\":{},\"expected\":\"\\\"This should be rendered.\\\"\"}", false)
+}
+
+fn test_spec_inverted_truthy() -> bool {
+    return spec_case("{\"name\":\"Truthy\",\"data\":{\"boolean\":true},\"template\":\"\\\"{{^boolean}}This should not be rendered.{{/boolean}}\\\"\",\"partials\":{},\"expected\":\"\\\"\\\"\"}", false)
+}
+
+fn test_spec_inverted_null_is_falsey() -> bool {
+    return spec_case("{\"name\":\"Null is falsey\",\"data\":{\"null\":null},\"template\":\"\\\"{{^null}}This should be rendered.{{/null}}\\\"\",\"partials\":{},\"expected\":\"\\\"This should be rendered.\\\"\"}", false)
+}
+
+fn test_spec_inverted_context() -> bool {
+    return spec_case("{\"name\":\"Context\",\"data\":{\"context\":{\"name\":\"Joe\"}},\"template\":\"\\\"{{^context}}Hi {{name}}.{{/context}}\\\"\",\"partials\":{},\"expected\":\"\\\"\\\"\"}", false)
+}
+
+fn test_spec_inverted_list() -> bool {
+    return spec_case("{\"name\":\"List\",\"data\":{\"list\":[{\"n\":1},{\"n\":2},{\"n\":3}]},\"template\":\"\\\"{{^list}}{{n}}{{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"\\\"\"}", false)
+}
+
+fn test_spec_inverted_empty_list() -> bool {
+    return spec_case("{\"name\":\"Empty List\",\"data\":{\"list\":[]},\"template\":\"\\\"{{^list}}Yay lists!{{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"Yay lists!\\\"\"}", false)
+}
+
+fn test_spec_inverted_doubled() -> bool {
+    return spec_case("{\"name\":\"Doubled\",\"data\":{\"bool\":false,\"two\":\"second\"},\"template\":\"{{^bool}}\\n* first\\n{{/bool}}\\n* {{two}}\\n{{^bool}}\\n* third\\n{{/bool}}\\n\",\"partials\":{},\"expected\":\"* first\\n* second\\n* third\\n\"}", false)
+}
+
+fn test_spec_inverted_nested_falsey() -> bool {
+    return spec_case("{\"name\":\"Nested (Falsey)\",\"data\":{\"bool\":false},\"template\":\"| A {{^bool}}B {{^bool}}C{{/bool}} D{{/bool}} E |\",\"partials\":{},\"expected\":\"| A B C D E |\"}", false)
+}
+
+fn test_spec_inverted_nested_truthy() -> bool {
+    return spec_case("{\"name\":\"Nested (Truthy)\",\"data\":{\"bool\":true},\"template\":\"| A {{^bool}}B {{^bool}}C{{/bool}} D{{/bool}} E |\",\"partials\":{},\"expected\":\"| A  E |\"}", false)
+}
+
+fn test_spec_inverted_context_misses() -> bool {
+    return spec_case("{\"name\":\"Context Misses\",\"data\":{},\"template\":\"[{{^missing}}Cannot find key 'missing'!{{/missing}}]\",\"partials\":{},\"expected\":\"[Cannot find key 'missing'!]\"}", false)
+}
+
+fn test_spec_inverted_dotted_names_truthy() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Truthy\",\"data\":{\"a\":{\"b\":{\"c\":true}}},\"template\":\"\\\"{{^a.b.c}}Not Here{{/a.b.c}}\\\" == \\\"\\\"\",\"partials\":{},\"expected\":\"\\\"\\\" == \\\"\\\"\"}", false)
+}
+
+fn test_spec_inverted_dotted_names_falsey() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Falsey\",\"data\":{\"a\":{\"b\":{\"c\":false}}},\"template\":\"\\\"{{^a.b.c}}Not Here{{/a.b.c}}\\\" == \\\"Not Here\\\"\",\"partials\":{},\"expected\":\"\\\"Not Here\\\" == \\\"Not Here\\\"\"}", false)
+}
+
+fn test_spec_inverted_dotted_names_broken_chains() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Broken Chains\",\"data\":{\"a\":{}},\"template\":\"\\\"{{^a.b.c}}Not Here{{/a.b.c}}\\\" == \\\"Not Here\\\"\",\"partials\":{},\"expected\":\"\\\"Not Here\\\" == \\\"Not Here\\\"\"}", false)
+}
+
+fn test_spec_inverted_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Surrounding Whitespace\",\"data\":{\"boolean\":false},\"template\":\" | {{^boolean}}\\t|\\t{{/boolean}} | \\n\",\"partials\":{},\"expected\":\" | \\t|\\t | \\n\"}", false)
+}
+
+fn test_spec_inverted_internal_whitespace() -> bool {
+    return spec_case("{\"name\":\"Internal Whitespace\",\"data\":{\"boolean\":false},\"template\":\" | {{^boolean}} {{! Important Whitespace }}\\n {{/boolean}} | \\n\",\"partials\":{},\"expected\":\" |  \\n  | \\n\"}", false)
+}
+
+fn test_spec_inverted_indented_inline_sections() -> bool {
+    return spec_case("{\"name\":\"Indented Inline Sections\",\"data\":{\"boolean\":false},\"template\":\" {{^boolean}}NO{{/boolean}}\\n {{^boolean}}WAY{{/boolean}}\\n\",\"partials\":{},\"expected\":\" NO\\n WAY\\n\"}", false)
+}
+
+fn test_spec_inverted_standalone_lines() -> bool {
+    return spec_case("{\"name\":\"Standalone Lines\",\"data\":{\"boolean\":false},\"template\":\"| This Is\\n{{^boolean}}\\n|\\n{{/boolean}}\\n| A Line\\n\",\"partials\":{},\"expected\":\"| This Is\\n|\\n| A Line\\n\"}", false)
+}
+
+fn test_spec_inverted_standalone_indented_lines() -> bool {
+    return spec_case("{\"name\":\"Standalone Indented Lines\",\"data\":{\"boolean\":false},\"template\":\"| This Is\\n  {{^boolean}}\\n|\\n  {{/boolean}}\\n| A Line\\n\",\"partials\":{},\"expected\":\"| This Is\\n|\\n| A Line\\n\"}", false)
+}
+
+fn test_spec_inverted_standalone_line_endings() -> bool {
+    return spec_case("{\"name\":\"Standalone Line Endings\",\"data\":{\"boolean\":false},\"template\":\"|\\r\\n{{^boolean}}\\r\\n{{/boolean}}\\r\\n|\",\"partials\":{},\"expected\":\"|\\r\\n|\"}", false)
+}
+
+fn test_spec_inverted_standalone_without_previous_line() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Previous Line\",\"data\":{\"boolean\":false},\"template\":\"  {{^boolean}}\\n^{{/boolean}}\\n/\",\"partials\":{},\"expected\":\"^\\n/\"}", false)
+}
+
+fn test_spec_inverted_standalone_without_newline() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Newline\",\"data\":{\"boolean\":false},\"template\":\"^{{^boolean}}\\n/\\n  {{/boolean}}\",\"partials\":{},\"expected\":\"^\\n/\\n\"}", false)
+}
+
+fn test_spec_inverted_padding() -> bool {
+    return spec_case("{\"name\":\"Padding\",\"data\":{\"boolean\":false},\"template\":\"|{{^ boolean }}={{/ boolean }}|\",\"partials\":{},\"expected\":\"|=|\"}", false)
+}
+
+// ---------------------------------------------------------------------------
+// Specification module partials: 12 cases
+// ---------------------------------------------------------------------------
+
+fn test_spec_partials_basic_behavior() -> bool {
+    return spec_case("{\"name\":\"Basic Behavior\",\"data\":{},\"template\":\"\\\"{{>text}}\\\"\",\"partials\":{\"text\":\"from partial\"},\"expected\":\"\\\"from partial\\\"\"}", false)
+}
+
+fn test_spec_partials_failed_lookup() -> bool {
+    return spec_case("{\"name\":\"Failed Lookup\",\"data\":{},\"template\":\"\\\"{{>text}}\\\"\",\"partials\":{},\"expected\":\"\\\"\\\"\"}", false)
+}
+
+fn test_spec_partials_context() -> bool {
+    return spec_case("{\"name\":\"Context\",\"data\":{\"text\":\"content\"},\"template\":\"\\\"{{>partial}}\\\"\",\"partials\":{\"partial\":\"*{{text}}*\"},\"expected\":\"\\\"*content*\\\"\"}", false)
+}
+
+fn test_spec_partials_recursion() -> bool {
+    return spec_case("{\"name\":\"Recursion\",\"data\":{\"content\":\"X\",\"nodes\":[{\"content\":\"Y\",\"nodes\":[]}]},\"template\":\"{{>node}}\",\"partials\":{\"node\":\"{{content}}<{{#nodes}}{{>node}}{{/nodes}}>\"},\"expected\":\"X<Y<>>\"}", false)
+}
+
+fn test_spec_partials_nested() -> bool {
+    return spec_case("{\"name\":\"Nested\",\"data\":{\"a\":\"hello\",\"b\":\"world\"},\"template\":\"{{>outer}}\",\"partials\":{\"outer\":\"*{{a}} {{>inner}}*\",\"inner\":\"{{b}}!\"},\"expected\":\"*hello world!*\"}", false)
+}
+
+fn test_spec_partials_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Surrounding Whitespace\",\"data\":{},\"template\":\"| {{>partial}} |\",\"partials\":{\"partial\":\"\\t|\\t\"},\"expected\":\"| \\t|\\t |\"}", false)
+}
+
+fn test_spec_partials_inline_indentation() -> bool {
+    return spec_case("{\"name\":\"Inline Indentation\",\"data\":{\"data\":\"|\"},\"template\":\"  {{data}}  {{> partial}}\\n\",\"partials\":{\"partial\":\">\\n>\"},\"expected\":\"  |  >\\n>\\n\"}", false)
+}
+
+fn test_spec_partials_standalone_line_endings() -> bool {
+    return spec_case("{\"name\":\"Standalone Line Endings\",\"data\":{},\"template\":\"|\\r\\n{{>partial}}\\r\\n|\",\"partials\":{\"partial\":\">\"},\"expected\":\"|\\r\\n>|\"}", false)
+}
+
+fn test_spec_partials_standalone_without_previous_line() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Previous Line\",\"data\":{},\"template\":\"  {{>partial}}\\n>\",\"partials\":{\"partial\":\">\\n>\"},\"expected\":\"  >\\n  >>\"}", false)
+}
+
+fn test_spec_partials_standalone_without_newline() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Newline\",\"data\":{},\"template\":\">\\n  {{>partial}}\",\"partials\":{\"partial\":\">\\n>\"},\"expected\":\">\\n  >\\n  >\"}", false)
+}
+
+fn test_spec_partials_standalone_indentation() -> bool {
+    return spec_case("{\"name\":\"Standalone Indentation\",\"data\":{\"content\":\"<\\n->\"},\"template\":\"\\\\\\n {{>partial}}\\n/\\n\",\"partials\":{\"partial\":\"|\\n{{{content}}}\\n|\\n\"},\"expected\":\"\\\\\\n |\\n <\\n->\\n |\\n/\\n\"}", false)
+}
+
+fn test_spec_partials_padding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Padding Whitespace\",\"data\":{\"boolean\":true},\"template\":\"|{{> partial }}|\",\"partials\":{\"partial\":\"[]\"},\"expected\":\"|[]|\"}", false)
+}
+
+// ---------------------------------------------------------------------------
+// Specification module sections: 34 cases
+// ---------------------------------------------------------------------------
+
+fn test_spec_sections_truthy() -> bool {
+    return spec_case("{\"name\":\"Truthy\",\"data\":{\"boolean\":true},\"template\":\"\\\"{{#boolean}}This should be rendered.{{/boolean}}\\\"\",\"partials\":{},\"expected\":\"\\\"This should be rendered.\\\"\"}", false)
+}
+
+fn test_spec_sections_falsey() -> bool {
+    return spec_case("{\"name\":\"Falsey\",\"data\":{\"boolean\":false},\"template\":\"\\\"{{#boolean}}This should not be rendered.{{/boolean}}\\\"\",\"partials\":{},\"expected\":\"\\\"\\\"\"}", false)
+}
+
+fn test_spec_sections_null_is_falsey() -> bool {
+    return spec_case("{\"name\":\"Null is falsey\",\"data\":{\"null\":null},\"template\":\"\\\"{{#null}}This should not be rendered.{{/null}}\\\"\",\"partials\":{},\"expected\":\"\\\"\\\"\"}", false)
+}
+
+fn test_spec_sections_context() -> bool {
+    return spec_case("{\"name\":\"Context\",\"data\":{\"context\":{\"name\":\"Joe\"}},\"template\":\"\\\"{{#context}}Hi {{name}}.{{/context}}\\\"\",\"partials\":{},\"expected\":\"\\\"Hi Joe.\\\"\"}", false)
+}
+
+fn test_spec_sections_parent_contexts() -> bool {
+    return spec_case("{\"name\":\"Parent contexts\",\"data\":{\"a\":\"foo\",\"b\":\"wrong\",\"sec\":{\"b\":\"bar\"},\"c\":{\"d\":\"baz\"}},\"template\":\"\\\"{{#sec}}{{a}}, {{b}}, {{c.d}}{{/sec}}\\\"\",\"partials\":{},\"expected\":\"\\\"foo, bar, baz\\\"\"}", false)
+}
+
+fn test_spec_sections_variable_test() -> bool {
+    return spec_case("{\"name\":\"Variable test\",\"data\":{\"foo\":\"bar\"},\"template\":\"\\\"{{#foo}}{{.}} is {{foo}}{{/foo}}\\\"\",\"partials\":{},\"expected\":\"\\\"bar is bar\\\"\"}", false)
+}
+
+fn test_spec_sections_list_contexts() -> bool {
+    return spec_case("{\"name\":\"List Contexts\",\"data\":{\"tops\":[{\"tname\":{\"upper\":\"A\",\"lower\":\"a\"},\"middles\":[{\"mname\":\"1\",\"bottoms\":[{\"bname\":\"x\"},{\"bname\":\"y\"}]}]}]},\"template\":\"{{#tops}}{{#middles}}{{tname.lower}}{{mname}}.{{#bottoms}}{{tname.upper}}{{mname}}{{bname}}.{{/bottoms}}{{/middles}}{{/tops}}\",\"partials\":{},\"expected\":\"a1.A1x.A1y.\"}", false)
+}
+
+fn test_spec_sections_deeply_nested_contexts() -> bool {
+    return spec_case("{\"name\":\"Deeply Nested Contexts\",\"data\":{\"a\":{\"one\":1},\"b\":{\"two\":2},\"c\":{\"three\":3,\"d\":{\"four\":4,\"five\":5}}},\"template\":\"{{#a}}\\n{{one}}\\n{{#b}}\\n{{one}}{{two}}{{one}}\\n{{#c}}\\n{{one}}{{two}}{{three}}{{two}}{{one}}\\n{{#d}}\\n{{one}}{{two}}{{three}}{{four}}{{three}}{{two}}{{one}}\\n{{#five}}\\n{{one}}{{two}}{{three}}{{four}}{{five}}{{four}}{{three}}{{two}}{{one}}\\n{{one}}{{two}}{{three}}{{four}}{{.}}6{{.}}{{four}}{{three}}{{two}}{{one}}\\n{{one}}{{two}}{{three}}{{four}}{{five}}{{four}}{{three}}{{two}}{{one}}\\n{{/five}}\\n{{one}}{{two}}{{three}}{{four}}{{three}}{{two}}{{one}}\\n{{/d}}\\n{{one}}{{two}}{{three}}{{two}}{{one}}\\n{{/c}}\\n{{one}}{{two}}{{one}}\\n{{/b}}\\n{{one}}\\n{{/a}}\\n\",\"partials\":{},\"expected\":\"1\\n121\\n12321\\n1234321\\n123454321\\n12345654321\\n123454321\\n1234321\\n12321\\n121\\n1\\n\"}", false)
+}
+
+fn test_spec_sections_list() -> bool {
+    return spec_case("{\"name\":\"List\",\"data\":{\"list\":[{\"item\":1},{\"item\":2},{\"item\":3}]},\"template\":\"\\\"{{#list}}{{item}}{{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"123\\\"\"}", false)
+}
+
+fn test_spec_sections_empty_list() -> bool {
+    return spec_case("{\"name\":\"Empty List\",\"data\":{\"list\":[]},\"template\":\"\\\"{{#list}}Yay lists!{{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"\\\"\"}", false)
+}
+
+fn test_spec_sections_doubled() -> bool {
+    return spec_case("{\"name\":\"Doubled\",\"data\":{\"bool\":true,\"two\":\"second\"},\"template\":\"{{#bool}}\\n* first\\n{{/bool}}\\n* {{two}}\\n{{#bool}}\\n* third\\n{{/bool}}\\n\",\"partials\":{},\"expected\":\"* first\\n* second\\n* third\\n\"}", false)
+}
+
+fn test_spec_sections_nested_truthy() -> bool {
+    return spec_case("{\"name\":\"Nested (Truthy)\",\"data\":{\"bool\":true},\"template\":\"| A {{#bool}}B {{#bool}}C{{/bool}} D{{/bool}} E |\",\"partials\":{},\"expected\":\"| A B C D E |\"}", false)
+}
+
+fn test_spec_sections_nested_falsey() -> bool {
+    return spec_case("{\"name\":\"Nested (Falsey)\",\"data\":{\"bool\":false},\"template\":\"| A {{#bool}}B {{#bool}}C{{/bool}} D{{/bool}} E |\",\"partials\":{},\"expected\":\"| A  E |\"}", false)
+}
+
+fn test_spec_sections_context_misses() -> bool {
+    return spec_case("{\"name\":\"Context Misses\",\"data\":{},\"template\":\"[{{#missing}}Found key 'missing'!{{/missing}}]\",\"partials\":{},\"expected\":\"[]\"}", false)
+}
+
+fn test_spec_sections_implicit_iterator_string() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterator - String\",\"data\":{\"list\":[\"a\",\"b\",\"c\",\"d\",\"e\"]},\"template\":\"\\\"{{#list}}({{.}}){{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"(a)(b)(c)(d)(e)\\\"\"}", false)
+}
+
+fn test_spec_sections_implicit_iterator_integer() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterator - Integer\",\"data\":{\"list\":[1,2,3,4,5]},\"template\":\"\\\"{{#list}}({{.}}){{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"(1)(2)(3)(4)(5)\\\"\"}", false)
+}
+
+fn test_spec_sections_implicit_iterator_decimal() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterator - Decimal\",\"data\":{\"list\":[1.1,2.2,3.3,4.4,5.5]},\"template\":\"\\\"{{#list}}({{.}}){{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"(1.1)(2.2)(3.3)(4.4)(5.5)\\\"\"}", false)
+}
+
+fn test_spec_sections_implicit_iterator_array() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterator - Array\",\"data\":{\"list\":[[1,2,3],[\"a\",\"b\",\"c\"]]},\"template\":\"\\\"{{#list}}({{#.}}{{.}}{{/.}}){{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"(123)(abc)\\\"\"}", false)
+}
+
+fn test_spec_sections_implicit_iterator_html_escaping() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterator - HTML Escaping\",\"data\":{\"list\":[\"&\",\"\\\"\",\"<\",\">\"]},\"template\":\"\\\"{{#list}}({{.}}){{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"(&amp;)(&quot;)(&lt;)(&gt;)\\\"\"}", false)
+}
+
+fn test_spec_sections_implicit_iterator_triple_mustache() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterator - Triple mustache\",\"data\":{\"list\":[\"&\",\"\\\"\",\"<\",\">\"]},\"template\":\"\\\"{{#list}}({{{.}}}){{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"(&)(\\\")(<)(>)\\\"\"}", false)
+}
+
+fn test_spec_sections_implicit_iterator_ampersand() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterator - Ampersand\",\"data\":{\"list\":[\"&\",\"\\\"\",\"<\",\">\"]},\"template\":\"\\\"{{#list}}({{&.}}){{/list}}\\\"\",\"partials\":{},\"expected\":\"\\\"(&)(\\\")(<)(>)\\\"\"}", false)
+}
+
+fn test_spec_sections_implicit_iterator_root_level() -> bool {
+    return spec_case("{\"name\":\"Implicit Iterator - Root-level\",\"data\":[{\"value\":\"a\"},{\"value\":\"b\"}],\"template\":\"\\\"{{#.}}({{value}}){{/.}}\\\"\",\"partials\":{},\"expected\":\"\\\"(a)(b)\\\"\"}", false)
+}
+
+fn test_spec_sections_dotted_names_truthy() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Truthy\",\"data\":{\"a\":{\"b\":{\"c\":true}}},\"template\":\"\\\"{{#a.b.c}}Here{{/a.b.c}}\\\" == \\\"Here\\\"\",\"partials\":{},\"expected\":\"\\\"Here\\\" == \\\"Here\\\"\"}", false)
+}
+
+fn test_spec_sections_dotted_names_falsey() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Falsey\",\"data\":{\"a\":{\"b\":{\"c\":false}}},\"template\":\"\\\"{{#a.b.c}}Here{{/a.b.c}}\\\" == \\\"\\\"\",\"partials\":{},\"expected\":\"\\\"\\\" == \\\"\\\"\"}", false)
+}
+
+fn test_spec_sections_dotted_names_broken_chains() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Broken Chains\",\"data\":{\"a\":{}},\"template\":\"\\\"{{#a.b.c}}Here{{/a.b.c}}\\\" == \\\"\\\"\",\"partials\":{},\"expected\":\"\\\"\\\" == \\\"\\\"\"}", false)
+}
+
+fn test_spec_sections_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Surrounding Whitespace\",\"data\":{\"boolean\":true},\"template\":\" | {{#boolean}}\\t|\\t{{/boolean}} | \\n\",\"partials\":{},\"expected\":\" | \\t|\\t | \\n\"}", false)
+}
+
+fn test_spec_sections_internal_whitespace() -> bool {
+    return spec_case("{\"name\":\"Internal Whitespace\",\"data\":{\"boolean\":true},\"template\":\" | {{#boolean}} {{! Important Whitespace }}\\n {{/boolean}} | \\n\",\"partials\":{},\"expected\":\" |  \\n  | \\n\"}", false)
+}
+
+fn test_spec_sections_indented_inline_sections() -> bool {
+    return spec_case("{\"name\":\"Indented Inline Sections\",\"data\":{\"boolean\":true},\"template\":\" {{#boolean}}YES{{/boolean}}\\n {{#boolean}}GOOD{{/boolean}}\\n\",\"partials\":{},\"expected\":\" YES\\n GOOD\\n\"}", false)
+}
+
+fn test_spec_sections_standalone_lines() -> bool {
+    return spec_case("{\"name\":\"Standalone Lines\",\"data\":{\"boolean\":true},\"template\":\"| This Is\\n{{#boolean}}\\n|\\n{{/boolean}}\\n| A Line\\n\",\"partials\":{},\"expected\":\"| This Is\\n|\\n| A Line\\n\"}", false)
+}
+
+fn test_spec_sections_indented_standalone_lines() -> bool {
+    return spec_case("{\"name\":\"Indented Standalone Lines\",\"data\":{\"boolean\":true},\"template\":\"| This Is\\n  {{#boolean}}\\n|\\n  {{/boolean}}\\n| A Line\\n\",\"partials\":{},\"expected\":\"| This Is\\n|\\n| A Line\\n\"}", false)
+}
+
+fn test_spec_sections_standalone_line_endings() -> bool {
+    return spec_case("{\"name\":\"Standalone Line Endings\",\"data\":{\"boolean\":true},\"template\":\"|\\r\\n{{#boolean}}\\r\\n{{/boolean}}\\r\\n|\",\"partials\":{},\"expected\":\"|\\r\\n|\"}", false)
+}
+
+fn test_spec_sections_standalone_without_previous_line() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Previous Line\",\"data\":{\"boolean\":true},\"template\":\"  {{#boolean}}\\n#{{/boolean}}\\n/\",\"partials\":{},\"expected\":\"#\\n/\"}", false)
+}
+
+fn test_spec_sections_standalone_without_newline() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Newline\",\"data\":{\"boolean\":true},\"template\":\"#{{#boolean}}\\n/\\n  {{/boolean}}\",\"partials\":{},\"expected\":\"#\\n/\\n\"}", false)
+}
+
+fn test_spec_sections_padding() -> bool {
+    return spec_case("{\"name\":\"Padding\",\"data\":{\"boolean\":true},\"template\":\"|{{# boolean }}={{/ boolean }}|\",\"partials\":{},\"expected\":\"|=|\"}", false)
+}
+
+// ---------------------------------------------------------------------------
+// Specification module ~dynamic-names: 19 cases
+// ---------------------------------------------------------------------------
+
+fn test_spec_dynamic_names_basic_behavior_partial() -> bool {
+    return spec_case("{\"name\":\"Basic Behavior - Partial\",\"data\":{\"dynamic\":\"content\"},\"template\":\"\\\"{{>*dynamic}}\\\"\",\"partials\":{\"content\":\"Hello, world!\"},\"expected\":\"\\\"Hello, world!\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_basic_behavior_name_resolution() -> bool {
+    return spec_case("{\"name\":\"Basic Behavior - Name Resolution\",\"data\":{\"dynamic\":\"content\",\"*dynamic\":\"wrong\"},\"template\":\"\\\"{{>*dynamic}}\\\"\",\"partials\":{\"content\":\"Hello, world!\",\"wrong\":\"Invisible\"},\"expected\":\"\\\"Hello, world!\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_context_misses_partial() -> bool {
+    return spec_case("{\"name\":\"Context Misses - Partial\",\"data\":{},\"template\":\"\\\"{{>*missing}}\\\"\",\"partials\":{\"missing\":\"Hello, world!\"},\"expected\":\"\\\"\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_failed_lookup_partial() -> bool {
+    return spec_case("{\"name\":\"Failed Lookup - Partial\",\"data\":{\"dynamic\":\"content\"},\"template\":\"\\\"{{>*dynamic}}\\\"\",\"partials\":{\"foobar\":\"Hello, world!\"},\"expected\":\"\\\"\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_context() -> bool {
+    return spec_case("{\"name\":\"Context\",\"data\":{\"text\":\"Hello, world!\",\"example\":\"partial\"},\"template\":\"\\\"{{>*example}}\\\"\",\"partials\":{\"partial\":\"*{{text}}*\"},\"expected\":\"\\\"*Hello, world!*\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_dotted_names() -> bool {
+    return spec_case("{\"name\":\"Dotted Names\",\"data\":{\"text\":\"Hello, world!\",\"foo\":{\"bar\":{\"baz\":\"partial\"}}},\"template\":\"\\\"{{>*foo.bar.baz}}\\\"\",\"partials\":{\"partial\":\"*{{text}}*\"},\"expected\":\"\\\"*Hello, world!*\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_dotted_names_operator_precedence() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Operator Precedence\",\"data\":{\"text\":\"Hello, world!\",\"foo\":\"test\",\"test\":{\"bar\":{\"baz\":\"partial\"}}},\"template\":\"\\\"{{>*foo.bar.baz}}\\\"\",\"partials\":{\"partial\":\"*{{text}}*\"},\"expected\":\"\\\"\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_dotted_names_failed_lookup() -> bool {
+    return spec_case("{\"name\":\"Dotted Names - Failed Lookup\",\"data\":{\"foo\":{\"text\":\"Hello, world!\",\"bar\":{\"baz\":\"partial\"}}},\"template\":\"\\\"{{>*foo.bar.baz}}\\\"\",\"partials\":{\"partial\":\"*{{text}}*\"},\"expected\":\"\\\"**\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_dotted_names_context_stacking() -> bool {
+    return spec_case("{\"name\":\"Dotted names - Context Stacking\",\"data\":{\"section1\":{\"value\":\"section1\"},\"section2\":{\"dynamic\":\"partial\",\"value\":\"section2\"}},\"template\":\"{{#section1}}{{>*section2.dynamic}}{{/section1}}\",\"partials\":{\"partial\":\"\\\"{{value}}\\\"\"},\"expected\":\"\\\"section1\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_dotted_names_context_stacking_under_repetition() -> bool {
+    return spec_case("{\"name\":\"Dotted names - Context Stacking Under Repetition\",\"data\":{\"value\":\"test\",\"section1\":[1,2],\"section2\":{\"dynamic\":\"partial\",\"value\":\"section2\"}},\"template\":\"{{#section1}}{{>*section2.dynamic}}{{/section1}}\",\"partials\":{\"partial\":\"{{value}}\"},\"expected\":\"testtest\"}", true)
+}
+
+fn test_spec_dynamic_names_dotted_names_context_stacking_failed_lookup() -> bool {
+    return spec_case("{\"name\":\"Dotted names - Context Stacking Failed Lookup\",\"data\":{\"section1\":[1,2],\"section2\":{\"dynamic\":\"partial\",\"value\":\"section2\"}},\"template\":\"{{#section1}}{{>*section2.dynamic}}{{/section1}}\",\"partials\":{\"partial\":\"\\\"{{value}}\\\"\"},\"expected\":\"\\\"\\\"\\\"\\\"\"}", true)
+}
+
+fn test_spec_dynamic_names_recursion() -> bool {
+    return spec_case("{\"name\":\"Recursion\",\"data\":{\"template\":\"node\",\"content\":\"X\",\"nodes\":[{\"content\":\"Y\",\"nodes\":[]}]},\"template\":\"{{>*template}}\",\"partials\":{\"node\":\"{{content}}<{{#nodes}}{{>*template}}{{/nodes}}>\"},\"expected\":\"X<Y<>>\"}", true)
+}
+
+fn test_spec_dynamic_names_surrounding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Surrounding Whitespace\",\"data\":{\"partial\":\"foobar\"},\"template\":\"| {{>*partial}} |\",\"partials\":{\"foobar\":\"\\t|\\t\"},\"expected\":\"| \\t|\\t |\"}", true)
+}
+
+fn test_spec_dynamic_names_inline_indentation() -> bool {
+    return spec_case("{\"name\":\"Inline Indentation\",\"data\":{\"dynamic\":\"partial\",\"data\":\"|\"},\"template\":\"  {{data}}  {{>*dynamic}}\\n\",\"partials\":{\"partial\":\">\\n>\"},\"expected\":\"  |  >\\n>\\n\"}", true)
+}
+
+fn test_spec_dynamic_names_standalone_line_endings() -> bool {
+    return spec_case("{\"name\":\"Standalone Line Endings\",\"data\":{\"dynamic\":\"partial\"},\"template\":\"|\\r\\n{{>*dynamic}}\\r\\n|\",\"partials\":{\"partial\":\">\"},\"expected\":\"|\\r\\n>|\"}", true)
+}
+
+fn test_spec_dynamic_names_standalone_without_previous_line() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Previous Line\",\"data\":{\"dynamic\":\"partial\"},\"template\":\"  {{>*dynamic}}\\n>\",\"partials\":{\"partial\":\">\\n>\"},\"expected\":\"  >\\n  >>\"}", true)
+}
+
+fn test_spec_dynamic_names_standalone_without_newline() -> bool {
+    return spec_case("{\"name\":\"Standalone Without Newline\",\"data\":{\"dynamic\":\"partial\"},\"template\":\">\\n  {{>*dynamic}}\",\"partials\":{\"partial\":\">\\n>\"},\"expected\":\">\\n  >\\n  >\"}", true)
+}
+
+fn test_spec_dynamic_names_standalone_indentation() -> bool {
+    return spec_case("{\"name\":\"Standalone Indentation\",\"data\":{\"dynamic\":\"partial\",\"content\":\"<\\n->\"},\"template\":\"\\\\\\n {{>*dynamic}}\\n/\\n\",\"partials\":{\"partial\":\"|\\n{{{content}}}\\n|\\n\"},\"expected\":\"\\\\\\n |\\n <\\n->\\n |\\n/\\n\"}", true)
+}
+
+fn test_spec_dynamic_names_padding_whitespace() -> bool {
+    return spec_case("{\"name\":\"Padding Whitespace\",\"data\":{\"dynamic\":\"partial\",\"boolean\":true},\"template\":\"|{{> * dynamic }}|\",\"partials\":{\"partial\":\"[]\"},\"expected\":\"|[]|\"}", true)
+}
+

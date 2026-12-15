@@ -1,0 +1,41 @@
+{
+  "site": {
+    "title": "Onyx & Co.",
+    "base_url": "https://example.org",
+    "year": 2026
+  },
+  "nav": [
+    {"title": "Home", "href": "index.html"},
+    {"title": "About us", "href": "about.html"}
+  ],
+  "pages": [
+    {
+      "file": "index.html",
+      "template": "home",
+      "title": "Home",
+      "intro": "Templates <compiled> once & rendered many times.",
+      "news": [
+        {"date": "2026-12-01", "text": "Version 0.1.0 is out"},
+        {"date": "2026-11-20", "text": "Partials now indent \"standalone\" lines"}
+      ]
+    },
+    {
+      "file": "about.html",
+      "template": "about",
+      "title": "About us",
+      "people": [
+        {"name": "Ann", "role": "templates"},
+        {"name": "Bo", "role": null}
+      ]
+    }
+  ],
+  "server": {
+    "name": "example.org",
+    "port": 8080,
+    "root": "/srv/www/example.org",
+    "redirects": [
+      {"from": "/old-about", "to": "/about.html"},
+      {"from": "/news", "to": "/index.html#news"}
+    ]
+  }
+}

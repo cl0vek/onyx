@@ -1,0 +1,15 @@
+name:onyx
+version:0.1.0
+description:Mustache templates over jasper JSON documents: compiled once to a flat program, rendered many times, with the full core specification, dynamic partial names, typed errors with line and column, limits on output, depth and steps, and opt-in strict mode, escapers, filters and loop variables.
+license:MIT OR Apache-2.0
+category:web-development
+category:utilities
+keyword:mustache
+keyword:template
+keyword:templating
+keyword:html
+keyword:json
+keyword:logic-less
+keyword:partials
+keyword:render
+dep:jasper=../jasper/src

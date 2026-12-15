@@ -1,0 +1,157 @@
+// render: renders a Mustache template with JSON data.
+//
+//     render [OPTIONS] TEMPLATE DATA.json [NAME=FILE ...]
+//
+// Each NAME=FILE registers FILE as the partial `{{> NAME}}`. The result goes
+// to standard output. Options:
+//
+//     --strict          a missing variable is an error
+//     --escape MODE     html (the default), none, json, url or shell
+//     --ext             filters, @index/@first/@last/@key and {{#each}}
+//     --dynamic         dynamic partial names {{>*name}}
+//     --missing-partial a missing partial is an error
+//
+// Exit status: 0 on success, 1 for a bad template, data file or render
+// error, 2 for a usage error.
+use std::Option
+use std::Result
+use onyx::Escape
+
+fn fail(what: &str, detail: &bytes) -> i32 {
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "render: ")
+    std::append_str(&mut msg, what)
+    std::append_bytes(&mut msg, detail)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return 1
+}
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: render [--strict] [--escape html|none|json|url|shell] [--ext] [--dynamic] [--missing-partial] TEMPLATE DATA.json [NAME=FILE ...]\n")
+    return 2
+}
+
+fn read_file(path: &bytes, out: &mut bytes) -> bool {
+    match fs::read_all_bytes(path) {
+        Ok(data) => {
+            *out = data
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn main() -> i32 {
+    var copts = onyx::options()
+    var ropts = onyx::render_options()
+    var positional: [bytes] = seq_new()
+    var i = 1
+    while i < args::count() {
+        var a: bytes = seq_new()
+        let got = args::get(i, &mut a)
+        if std::bytes_eq_str(&a, "--strict") {
+            ropts.strict = true
+        } else if std::bytes_eq_str(&a, "--ext") {
+            copts.filters = true
+            copts.loops = true
+        } else if std::bytes_eq_str(&a, "--dynamic") {
+            copts.dynamic_names = true
+        } else if std::bytes_eq_str(&a, "--missing-partial") {
+            ropts.missing_partial_is_error = true
+        } else if std::bytes_eq_str(&a, "--escape") {
+            if i + 1 >= args::count() {
+                return usage()
+            }
+            i = i + 1
+            var m: bytes = seq_new()
+            let g = args::get(i, &mut m)
+            if std::bytes_eq_str(&m, "html") {
+                ropts.escape = Escape::Html
+            } else if std::bytes_eq_str(&m, "none") {
+                ropts.escape = Escape::Off
+            } else if std::bytes_eq_str(&m, "json") {
+                ropts.escape = Escape::Json
+            } else if std::bytes_eq_str(&m, "url") {
+                ropts.escape = Escape::Url
+            } else if std::bytes_eq_str(&m, "shell") {
+                ropts.escape = Escape::Shell
+            } else {
+                return usage()
+            }
+        } else if len(a) > 2 && a[0] == '-' && a[1] == '-' {
+            return usage()
+        } else {
+            push(positional, a)
+        }
+        i = i + 1
+    }
+    if len(positional) < 2 {
+        return usage()
+    }
+
+    var partials = onyx::partials_new()
+    for k in 2..len(positional) {
+        let spec = &positional[k]
+        let eq = std::bytes_find_str(spec, "=", 0)
+        if eq <= 0 {
+            return usage()
+        }
+        let path = std::clone_bytes(spec[eq + 1:len(spec)])
+        var src: bytes = seq_new()
+        if !read_file(&path, &mut src) {
+            return fail("cannot read ", &path)
+        }
+        match onyx::partials_add_bytes(&mut partials, spec[0:eq], &src, &copts) {
+            Ok(b) => { }
+            Err(e) => {
+                var msg = path
+                std::append_str(&mut msg, ": ")
+                onyx::append_error(&mut msg, e)
+                return fail("", &msg)
+            }
+        }
+    }
+
+    var src: bytes = seq_new()
+    if !read_file(&positional[0], &mut src) {
+        return fail("cannot read ", &positional[0])
+    }
+    var text: bytes = seq_new()
+    if !read_file(&positional[1], &mut text) {
+        return fail("cannot read ", &positional[1])
+    }
+    match jasper::parse(&text) {
+        Ok(doc) => {
+            match onyx::compile(&src, &copts) {
+                Ok(tpl) => {
+                    var out: bytes = seq_new()
+                    match onyx::render_with(&tpl, &doc, 0, &partials, &ropts, &mut out) {
+                        Ok(done) => {
+                            let w = fs::write_all(1, &out)
+                            return 0
+                        }
+                        Err(e) => {
+                            var msg = std::clone_bytes(&positional[0])
+                            std::append_str(&mut msg, ": ")
+                            onyx::append_render_error(&mut msg, &e)
+                            return fail("", &msg)
+                        }
+                    }
+                }
+                Err(e) => {
+                    var msg = std::clone_bytes(&positional[0])
+                    std::append_str(&mut msg, ": ")
+                    onyx::append_error(&mut msg, e)
+                    return fail("", &msg)
+                }
+            }
+        }
+        Err(e) => {
+            var msg = std::clone_bytes(&positional[1])
+            std::append_str(&mut msg, ": ")
+            jasper::append_error(&mut msg, e)
+            return fail("", &msg)
+        }
+    }
+}

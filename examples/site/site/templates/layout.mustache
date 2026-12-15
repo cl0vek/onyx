@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{page.title}} | {{site.title}}</title>
+</head>
+<body>
+  {{> nav}}
+  <main>
+    {{#page}}
+    {{> content}}
+    {{/page}}
+  </main>
+  <footer>&copy; {{site.year}} {{site.title}}</footer>
+</body>
+</html>

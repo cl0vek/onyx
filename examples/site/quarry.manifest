@@ -1,0 +1,3 @@
+entry:src/main.cave
+dep:onyx=../../src
+dep:jasper=../../../jasper/src

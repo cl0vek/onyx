@@ -1,0 +1,10 @@
+<h1>{{title}}</h1>
+<p>{{intro}}</p>
+<ul id="news">
+{{#news}}
+  <li><time>{{date}}</time> {{text}}</li>
+{{/news}}
+{{^news}}
+  <li>No news.</li>
+{{/news}}
+</ul>
